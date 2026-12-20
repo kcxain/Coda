@@ -91,10 +91,15 @@ actor BilibiliClient {
     }
 
     private struct CacheEntry {
-        let value: JSONValue
+        /// Store raw UTF-8 JSON bytes instead of an expanded `JSONValue` AST
+        /// (~15x smaller memory footprint, zero persistent `_DictionaryStorage` bloat).
+        let rawJSON: Data
         let expiresAt: Date
         let group: String
     }
+
+    private static let maxCacheEntries = 16
+    private static let maxCacheBytes = 2 * 1024 * 1024
 
     private struct CooldownEntry {
         let until: Date
@@ -144,6 +149,12 @@ actor BilibiliClient {
 
     func invalidate(group: String) {
         cache = cache.filter { $0.value.group != group }
+    }
+
+    func clearTransientCache() {
+        cache.removeAll()
+        preferredHosts.removeAll()
+        lastStreamHost.removeAll()
     }
 
     private func mergedCookieFields(override: [String: String]? = nil) -> [String: String] {
@@ -246,8 +257,9 @@ actor BilibiliClient {
         overrideCredentials: [String: String]? = nil
     ) async throws -> JSONValue {
         let cacheKey = "\(stage.rawValue):\(path)?\(BilibiliWBISigner.encodeQuery(params))\(sign ? "#wbi" : "")"
-        if ttl > 0, overrideCredentials == nil, let cached = cache[cacheKey], cached.expiresAt > Date() {
-            return cached.value
+        if ttl > 0, overrideCredentials == nil, let cached = cache[cacheKey], cached.expiresAt > Date(),
+           let decoded = try? JSONDecoder().decode(JSONValue.self, from: cached.rawJSON) {
+            return decoded
         }
 
         let result = try await performRequest(
@@ -260,14 +272,29 @@ actor BilibiliClient {
             overrideCredentials: overrideCredentials
         ).data
 
-        if ttl > 0, overrideCredentials == nil {
-            if cache.count > 100 {
-                let now = Date()
+        if ttl > 0, overrideCredentials == nil,
+           let encoded = try? JSONEncoder().encode(result),
+           encoded.count <= 512 * 1024 {
+            let now = Date()
+            if cache.count >= Self.maxCacheEntries {
                 cache = cache.filter { $0.value.expiresAt > now }
             }
-            cache[cacheKey] = CacheEntry(value: result, expiresAt: Date().addingTimeInterval(ttl), group: group)
+            cache[cacheKey] = CacheEntry(rawJSON: encoded, expiresAt: now.addingTimeInterval(ttl), group: group)
+            trimCacheBudget()
         }
         return result
+    }
+
+    private func trimCacheBudget() {
+        var totalBytes = cache.values.reduce(0) { $0 + $1.rawJSON.count }
+        guard cache.count > Self.maxCacheEntries || totalBytes > Self.maxCacheBytes else { return }
+        let sortedKeys = cache.sorted { $0.value.expiresAt < $1.value.expiresAt }.map(\.key)
+        for key in sortedKeys {
+            guard cache.count > Self.maxCacheEntries || totalBytes > Self.maxCacheBytes else { break }
+            if let removed = cache.removeValue(forKey: key) {
+                totalBytes -= removed.rawJSON.count
+            }
+        }
     }
 
     func post(
@@ -679,9 +706,12 @@ actor BilibiliClient {
     }
 
     /// Resolves a playable URL for `stream`:
-    /// 1. Tries headerless-compatible CDN URLs (iPhone PlayViewUnite + WBI URLs) for instant direct streaming.
-    /// 2. Falls back to downloading with `Referer: https://www.bilibili.com/` to a local cached `file://` URL
-    ///    (and remuxing `appleLayout` fragmented AAC to ADTS `.aac` when needed so CoreAudio gets exact duration).
+    /// 1. Probes CDN URLs with the exact same `Referer`/`Origin`/`User-Agent` headers that
+    ///    `RemoteAudioSource` sends, enabling instant incremental HTTP streaming (0 MB whole-file
+    ///    RAM spike, works even for multi-hour 8K concerts).
+    /// 2. Only for short (`<= 16 MB`) fragmented AAC tracks with Apple's roll-recovery + elst
+    ///    duration quirk, downloads to a disk-backed temp file (`URLSession.download`) and remuxes
+    ///    to ADTS `.aac` so CoreAudio gets exact duration & seeking.
     func resolvePlayableAudio(
         stream: BilibiliAudioStream,
         allStreams: [BilibiliAudioStream],
@@ -693,48 +723,65 @@ actor BilibiliClient {
         let recent = lastStreamHost[streamKey]
         let previousHost = (recent != nil && recent!.until > Date()) ? recent!.host : nil
 
-        // 1. Try direct headerless streaming for FLAC or AAC (instant playback without download).
-        if stream.codec == .flac {
-            if let direct = await pickDirectStream(stream: stream, previousHost: previousHost) {
-                rememberHost(streamKey: streamKey, url: direct.url)
-                return direct
-            }
-        } else if stream.codec == .aac {
-            // Try iPhone PlayViewUnite headerless CDN URLs matching this exact DASH representation.
-            let mobileTracks = await fetchIPhoneAudioTracks(bvid: bvid, cid: cid, aid: aid, durationMS: stream.durationMS)
-            if let mobile = mobileTracks.first(where: { $0.id == stream.id }) {
-                let matchingURLs = mobile.urls.filter { mURL in
-                    BilibiliValidators.validMediaURL(mURL)
-                        && stream.urls.contains(where: { Self.urlPath($0) == Self.urlPath(mURL) })
+        // 1. Try direct authenticated HTTP streaming on the primary stream and fallbacks.
+        let candidates = fallbackCandidates(primary: stream, allStreams: allStreams)
+        for candidate in candidates {
+            try Task.checkCancellation()
+            switch await probeDirectStream(stream: candidate, previousHost: previousHost) {
+            case .direct(let resolved):
+                rememberHost(streamKey: streamKey, url: resolved.url)
+                return resolved
+            case .needsADTSRemux(let urlString, _):
+                if let remuxed = await downloadAndRemuxShortAAC(
+                    urlString: urlString,
+                    stream: candidate,
+                    bvid: bvid,
+                    cid: cid
+                ) {
+                    return remuxed
                 }
-                if !matchingURLs.isEmpty {
-                    let mobileStream = BilibiliAudioStream(
-                        id: stream.id, codec: stream.codec, urls: matchingURLs,
-                        bitrate: stream.bitrate, quality: stream.quality, actual: stream.actual,
-                        durationMS: stream.durationMS, expectedSize: mobile.size
-                    )
-                    if let direct = await pickDirectStream(stream: mobileStream, previousHost: previousHost) {
-                        rememberHost(streamKey: streamKey, url: direct.url)
-                        return direct
-                    }
-                }
-            }
-            if let direct = await pickDirectStream(stream: stream, previousHost: previousHost) {
-                rememberHost(streamKey: streamKey, url: direct.url)
-                return direct
+                // If remux fails or is cancelled, fall back to direct streaming if not cancelled.
+                try Task.checkCancellation()
+                let bitrate = candidate.bitrate
+                return BilibiliResolvedAudio(
+                    url: urlString,
+                    durationMS: candidate.durationMS,
+                    bitrate: bitrate,
+                    size: candidate.expectedSize ?? 0,
+                    format: candidate.formatExtension,
+                    quality: candidate.quality
+                )
+            case .unavailable:
+                continue
             }
         }
 
-        // 2. Fallback: download with Referer + User-Agent to local file cache (100% immune to CDN Referer 403s
-        //    and Apple AudioFileStream fragmented-MP4 edit-list bugs).
-        let candidates = fallbackCandidates(primary: stream, allStreams: allStreams)
-        for candidate in candidates {
-            if let local = await downloadAuthenticatedStream(stream: candidate, bvid: bvid, cid: cid) {
-                return local
+        // 2. Last-resort fallback: try iPhone PlayViewUnite alternate CDN URLs for AAC.
+        if stream.codec == .aac {
+            let mobileTracks = await fetchIPhoneAudioTracks(bvid: bvid, cid: cid, aid: aid, durationMS: stream.durationMS)
+            if let mobile = mobileTracks.first(where: { $0.id == stream.id }) {
+                let validURLs = mobile.urls.filter { BilibiliValidators.validMediaURL($0) }
+                if !validURLs.isEmpty {
+                    let mobileStream = BilibiliAudioStream(
+                        id: stream.id, codec: stream.codec, urls: validURLs,
+                        bitrate: stream.bitrate, quality: stream.quality, actual: stream.actual,
+                        durationMS: stream.durationMS, expectedSize: mobile.size
+                    )
+                    if case .direct(let resolved) = await probeDirectStream(stream: mobileStream, previousHost: previousHost) {
+                        rememberHost(streamKey: streamKey, url: resolved.url)
+                        return resolved
+                    }
+                }
             }
         }
 
         throw BilibiliError.noStream("主备音频地址均无法读取，请稍后重试")
+    }
+
+    private enum ProbeOutcome {
+        case direct(BilibiliResolvedAudio)
+        case needsADTSRemux(urlString: String, totalSize: Int)
+        case unavailable
     }
 
     private func fallbackCandidates(primary: BilibiliAudioStream, allStreams: [BilibiliAudioStream]) -> [BilibiliAudioStream] {
@@ -756,10 +803,6 @@ actor BilibiliClient {
         lastStreamHost[streamKey] = (host, Date().addingTimeInterval(10))
     }
 
-    private static func urlPath(_ raw: String) -> String {
-        URL(string: raw)?.path ?? raw
-    }
-
     private static func urlDeadline(_ raw: String) -> TimeInterval {
         guard let components = URLComponents(string: raw),
               let item = components.queryItems?.first(where: { ["deadline", "expire", "expires"].contains($0.name.lowercased()) }),
@@ -769,36 +812,44 @@ actor BilibiliClient {
         return value.count <= 10 ? num : (num / 1000.0)
     }
 
-    private func pickDirectStream(stream: BilibiliAudioStream, previousHost: String?) async -> BilibiliResolvedAudio? {
+    private func probeDirectStream(stream: BilibiliAudioStream, previousHost: String?) async -> ProbeOutcome {
         let now = Date().timeIntervalSince1970
         let validURLs = stream.urls
             .filter { Self.urlDeadline($0) > now + 90 }
             .sorted { a, b in
-                let ha = URL(string: a)?.host ?? ""
-                let hb = URL(string: b)?.host ?? ""
-                let ra = (preferredHosts[ha] ?? 0) - (ha == previousHost ? 10 : 0)
-                let rb = (preferredHosts[hb] ?? 0) - (hb == previousHost ? 10 : 0)
+                let ha = URL(string: a)?.host?.lowercased() ?? ""
+                let hb = URL(string: b)?.host?.lowercased() ?? ""
+                let ra = (preferredHosts[ha] ?? 0) - (ha == previousHost ? 10 : 0) - (ha.contains(".mcdn.") ? 1 : 0)
+                let rb = (preferredHosts[hb] ?? 0) - (hb == previousHost ? 10 : 0) - (hb.contains(".mcdn.") ? 1 : 0)
                 return ra > rb
             }
 
         for urlString in validURLs {
+            if Task.isCancelled { return .unavailable }
             let host = URL(string: urlString)?.host ?? ""
-            if let probed = await probeHeaderless(urlString: urlString, stream: stream) {
+            let outcome = await probeAuthenticated(urlString: urlString, stream: stream)
+            switch outcome {
+            case .direct, .needsADTSRemux:
                 preferredHosts[host] = 1
-                return probed
-            } else {
+                return outcome
+            case .unavailable:
                 preferredHosts[host] = -1
             }
         }
-        return nil
+        return .unavailable
     }
 
-    private func probeHeaderless(urlString: String, stream: BilibiliAudioStream) async -> BilibiliResolvedAudio? {
-        guard let url = URL(string: urlString) else { return nil }
+    private func probeAuthenticated(urlString: String, stream: BilibiliAudioStream) async -> ProbeOutcome {
+        guard let url = URL(string: urlString) else { return .unavailable }
+        let headers = EncryptedAudio.downloadHeaders(for: url)
+
         func fetchRange(_ range: String) async -> (Data, HTTPURLResponse)? {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 3.0
-            req.setValue(BilibiliConstants.nativePlayerUserAgent, forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 4.0
+            req.setValue(BilibiliConstants.userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(BilibiliConstants.siteURL, forHTTPHeaderField: "Referer")
+            req.setValue(BilibiliConstants.originURL, forHTTPHeaderField: "Origin")
+            for (field, value) in headers { req.setValue(value, forHTTPHeaderField: field) }
             req.setValue("*/*", forHTTPHeaderField: "Accept")
             req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             req.setValue(range, forHTTPHeaderField: "Range")
@@ -815,104 +866,88 @@ actor BilibiliClient {
               totalSize >= 4096,
               (stream.expectedSize == nil || stream.expectedSize == totalSize),
               Self.isValidAudioInit(head, codec: stream.codec) else {
-            return nil
+            return .unavailable
         }
 
-        // Apple's AudioFileStream misreports duration on fragmented AAC with roll-recovery + elst;
-        // let the local ADTS remux path handle those cleanly.
-        if stream.codec == .aac, BilibiliADTSConverter.detectAppleLayout(head) != nil {
-            return nil
-        }
-
-        let tailStart = totalSize - 1024
-        guard let (tail, tailRes) = await fetchRange("bytes=\(tailStart)-"),
-              tailRes.statusCode == 206,
-              tail.count == 1024,
-              tailRes.value(forHTTPHeaderField: "Content-Range") == "bytes \(tailStart)-\(totalSize - 1)/\(totalSize)" else {
-            return nil
+        // Only short AAC tracks (<= 16 MB) with Apple's fragmented roll-recovery + elst layout
+        // benefit from local ADTS remuxing; multi-hour concerts & FLAC/Dolby stream directly.
+        if stream.codec == .aac,
+           totalSize <= BilibiliADTSConverter.maxBytes,
+           BilibiliADTSConverter.detectAppleLayout(head) != nil {
+            return .needsADTSRemux(urlString: urlString, totalSize: totalSize)
         }
 
         let bitrate = stream.durationMS > 0 ? Int((Double(totalSize) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
-        return BilibiliResolvedAudio(
+        return .direct(BilibiliResolvedAudio(
             url: urlString,
             durationMS: stream.durationMS,
             bitrate: bitrate,
             size: totalSize,
             format: stream.formatExtension,
             quality: stream.quality
-        )
+        ))
     }
 
-    private func downloadAuthenticatedStream(stream: BilibiliAudioStream, bvid: String, cid: String) async -> BilibiliResolvedAudio? {
+    private func downloadAndRemuxShortAAC(
+        urlString: String,
+        stream: BilibiliAudioStream,
+        bvid: String,
+        cid: String
+    ) async -> BilibiliResolvedAudio? {
         let baseKey = "\(bvid)_\(cid)_\(stream.id)"
-        for ext in ["aac", "m4a"] {
-            let existing = audioCacheDir.appendingPathComponent("\(baseKey).\(ext)")
-            if FileManager.default.fileExists(atPath: existing.path),
-               let attrs = try? FileManager.default.attributesOfItem(atPath: existing.path),
-               let size = attrs[.size] as? Int, size >= 4096 {
-                let bitrate = stream.durationMS > 0 ? Int((Double(size) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
-                return BilibiliResolvedAudio(
-                    url: existing.absoluteString,
-                    durationMS: stream.durationMS,
-                    bitrate: bitrate,
-                    size: size,
-                    format: ext == "aac" ? "aac" : stream.formatExtension,
-                    quality: stream.quality
-                )
-            }
+        let target = audioCacheDir.appendingPathComponent("\(baseKey).aac")
+        if FileManager.default.fileExists(atPath: target.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: target.path),
+           let size = attrs[.size] as? Int, size >= 4096 {
+            let bitrate = stream.durationMS > 0 ? Int((Double(size) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
+            return BilibiliResolvedAudio(
+                url: target.absoluteString,
+                durationMS: stream.durationMS,
+                bitrate: bitrate,
+                size: size,
+                format: "aac",
+                quality: stream.quality
+            )
         }
 
-        for urlString in stream.urls {
-            guard let url = URL(string: urlString) else { continue }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 25
-            req.setValue(BilibiliConstants.userAgent, forHTTPHeaderField: "User-Agent")
-            req.setValue(BilibiliConstants.siteURL, forHTTPHeaderField: "Referer")
-            req.setValue(BilibiliConstants.originURL, forHTTPHeaderField: "Origin")
-            req.setValue("bytes=0-", forHTTPHeaderField: "Range")
-
-            guard let (data, response) = try? await session.data(for: req),
-                  let http = response as? HTTPURLResponse,
-                  (http.statusCode == 200 || http.statusCode == 206),
-                  data.count >= 4096,
-                  Self.isValidAudioInit(data, codec: stream.codec) else {
-                continue
-            }
-
-            pruneAudioCacheIfNeeded()
-
-            // Remux fragmented Apple-layout AAC into ADTS `.aac` for rock-solid CoreAudio duration & seeking.
-            if stream.codec == .aac,
-               data.count <= BilibiliADTSConverter.maxBytes,
-               let adts = BilibiliADTSConverter.convertToADTS(data, expectedDurationMS: stream.durationMS) {
-                let target = audioCacheDir.appendingPathComponent("\(baseKey).aac")
-                if (try? adts.audio.write(to: target, options: .atomic)) != nil {
-                    let bitrate = adts.durationMS > 0 ? Int((Double(adts.audio.count) * 8000.0 / Double(adts.durationMS)).rounded()) : stream.bitrate
-                    return BilibiliResolvedAudio(
-                        url: target.absoluteString,
-                        durationMS: adts.durationMS,
-                        bitrate: bitrate,
-                        size: adts.audio.count,
-                        format: "aac",
-                        quality: stream.quality
-                    )
-                }
-            }
-
-            let target = audioCacheDir.appendingPathComponent("\(baseKey).m4a")
-            if (try? data.write(to: target, options: .atomic)) != nil {
-                let bitrate = stream.durationMS > 0 ? Int((Double(data.count) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
-                return BilibiliResolvedAudio(
-                    url: target.absoluteString,
-                    durationMS: stream.durationMS,
-                    bitrate: bitrate,
-                    size: data.count,
-                    format: stream.formatExtension,
-                    quality: stream.quality
-                )
-            }
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(BilibiliConstants.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(BilibiliConstants.siteURL, forHTTPHeaderField: "Referer")
+        req.setValue(BilibiliConstants.originURL, forHTTPHeaderField: "Origin")
+        for (field, value) in EncryptedAudio.downloadHeaders(for: url) {
+            req.setValue(value, forHTTPHeaderField: field)
         }
-        return nil
+
+        // Stream directly to a disk-backed temp file instead of buffering chunks in RAM.
+        guard let (tempURL, response) = try? await session.download(for: req),
+              let http = response as? HTTPURLResponse else {
+            return nil
+        }
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard (http.statusCode == 200 || http.statusCode == 206),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
+              let size = attrs[.size] as? Int,
+              size >= 4096, size <= BilibiliADTSConverter.maxBytes,
+              let data = try? Data(contentsOf: tempURL, options: .mappedIfSafe),
+              Self.isValidAudioInit(data, codec: .aac),
+              let adts = BilibiliADTSConverter.convertToADTS(data, expectedDurationMS: stream.durationMS) else {
+            return nil
+        }
+
+        pruneAudioCacheIfNeeded()
+        guard (try? adts.audio.write(to: target, options: .atomic)) != nil else { return nil }
+        let bitrate = adts.durationMS > 0 ? Int((Double(adts.audio.count) * 8000.0 / Double(adts.durationMS)).rounded()) : stream.bitrate
+        return BilibiliResolvedAudio(
+            url: target.absoluteString,
+            durationMS: adts.durationMS,
+            bitrate: bitrate,
+            size: adts.audio.count,
+            format: "aac",
+            quality: stream.quality
+        )
     }
 
     private func pruneAudioCacheIfNeeded(maxFiles: Int = 12) {

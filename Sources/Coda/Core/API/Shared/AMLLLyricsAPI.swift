@@ -238,7 +238,7 @@ actor AMLLLyricsIndex {
         let index = AMLLLyricsIndex()
         #if os(macOS)
         Task { @MainActor in
-            IdleMemoryEviction.install(hiddenDelay: .seconds(60)) {
+            IdleMemoryEviction.install(hiddenDelay: .seconds(20)) {
                 Task { await index.evictMemoryCache() }
             }
         }

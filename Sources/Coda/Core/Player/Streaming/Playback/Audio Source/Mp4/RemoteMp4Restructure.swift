@@ -141,6 +141,9 @@ final class RemoteMp4Restructure {
         urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
         urlRequest.addValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        for (field, value) in EncryptedAudio.downloadHeaders(for: url) {
+            urlRequest.setValue(value, forHTTPHeaderField: field)
+        }
         return urlRequest
     }
 }

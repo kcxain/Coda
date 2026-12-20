@@ -61,6 +61,14 @@ final class QQMusicClient: @unchecked Sendable {
         }
     }
 
+    func clearTransientCache() {
+        stateLock.withLock {
+            detailCache.removeAll()
+            vkeyCache.removeAll()
+            slowHosts.removeAll()
+        }
+    }
+
     func clearCookies() {
         stateLock.withLock {
             _cookies = [:]

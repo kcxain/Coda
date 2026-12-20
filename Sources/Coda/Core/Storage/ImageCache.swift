@@ -1,5 +1,6 @@
 #if os(macOS)
 import Combine
+import Darwin
 #endif
 import CryptoKit
 import Foundation
@@ -9,35 +10,53 @@ import SwiftUI
 
 #if os(macOS)
 /// Runs an eviction callback on system memory pressure or after the main window
-/// stays hidden (`!isOnScreen`) for `hiddenDelay`.
+/// stays non-visible (hidden, minimized, closed, or occluded behind other windows)
+/// for `hiddenDelay`, then asks Darwin `libmalloc` to return freed magazine pages
+/// to the OS.
 @MainActor
 final class IdleMemoryEviction {
     private static var retained: [IdleMemoryEviction] = []
+    private static var reliefTask: Task<Void, Never>?
     private var visibilityCancellable: AnyCancellable?
     private var hideTask: Task<Void, Never>?
     private let pressureSource: DispatchSourceMemoryPressure
 
-    static func install(hiddenDelay: Duration, onEvict: @escaping @Sendable () -> Void) {
+    static func install(hiddenDelay: Duration, onEvict: @escaping @MainActor @Sendable () -> Void) {
         retained.append(IdleMemoryEviction(hiddenDelay: hiddenDelay, onEvict: onEvict))
     }
 
-    private init(hiddenDelay: Duration, onEvict: @escaping @Sendable () -> Void) {
+    static func scheduleMallocRelief() {
+        reliefTask?.cancel()
+        reliefTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    private init(hiddenDelay: Duration, onEvict: @escaping @MainActor @Sendable () -> Void) {
         pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        pressureSource.setEventHandler(handler: onEvict)
+        pressureSource.setEventHandler {
+            MainActor.assumeIsolated {
+                onEvict()
+                Self.scheduleMallocRelief()
+            }
+        }
         pressureSource.resume()
 
-        visibilityCancellable = MainWindowVisibility.shared.$isOnScreen
+        visibilityCancellable = MainWindowVisibility.shared.$isVisible
             .removeDuplicates()
-            .sink { [weak self] onScreen in
+            .sink { [weak self] visible in
                 guard let self else { return }
                 self.hideTask?.cancel()
                 self.hideTask = nil
-                guard !onScreen else { return }
+                guard !visible else { return }
                 self.hideTask = Task {
                     do { try await Task.sleep(for: hiddenDelay) }
                     catch { return }
-                    guard !MainWindowVisibility.shared.isOnScreen else { return }
+                    guard !MainWindowVisibility.shared.isVisible else { return }
                     onEvict()
+                    Self.scheduleMallocRelief()
                 }
             }
     }
@@ -58,7 +77,7 @@ actor ImageCache {
         let cache = ImageCache()
         #if os(macOS)
         Task { @MainActor in
-            IdleMemoryEviction.install(hiddenDelay: .seconds(20)) {
+            IdleMemoryEviction.install(hiddenDelay: .seconds(15)) {
                 cache.evictMemoryCache()
             }
         }
@@ -102,8 +121,8 @@ actor ImageCache {
         self.maximumDiskBytes = max(0, maximumDiskBytes)
         self.now = now
         #if os(macOS)
-        memory.countLimit = 450
-        memory.totalCostLimit = 72 * 1024 * 1024
+        memory.countLimit = 220
+        memory.totalCostLimit = 36 * 1024 * 1024
         #else
         memory.countLimit = 300
         memory.totalCostLimit = 64 * 1024 * 1024

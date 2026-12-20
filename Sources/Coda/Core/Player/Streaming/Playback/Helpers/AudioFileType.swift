@@ -61,6 +61,7 @@ let fileTypesFromFileExtension: [String: AudioFileTypeID] =
         "aifc": kAudioFileAIFCType,
         "aiff": kAudioFileAIFFType,
         "m4a": kAudioFileM4AType,
+        "m4s": kAudioFileMPEG4Type,
         "mp4": kAudioFileMPEG4Type,
         "caf": kAudioFileCAFType,
         "aac": kAudioFileAAC_ADTSType,
@@ -73,6 +74,6 @@ let fileTypesFromFileExtension: [String: AudioFileTypeID] =
     ]
 
 func audioFileType(fileExtension: String) -> AudioFileTypeID {
-    guard let fileType = fileTypesFromFileExtension[fileExtension] else { return 0 }
+    guard let fileType = fileTypesFromFileExtension[fileExtension.lowercased()] else { return 0 }
     return fileType
 }

@@ -263,12 +263,14 @@ struct TrackRow: View {
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: rowHeight)
         .opacity(isPlayable && !needsNetwork ? 1 : 0.45)
-        #if os(iOS)
         .background(
             RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                #if os(macOS)
+                .fill(.primary.opacity(isHovering ? 0.08 : (isCurrent ? 0.045 : 0)))
+                #else
                 .fill(.primary.opacity(tapHighlightTrackID == track.id ? 0.08 : 0))
+                #endif
         )
-        #endif
         .contentShape(Rectangle())
         .scrollAwareHover { hovering in
             // Scrolling moves many rows beneath the pointer. Avoid starting a
@@ -276,7 +278,7 @@ struct TrackRow: View {
             hoveredTrackID = hovering ? track.id : nil
         }
         #if os(macOS)
-        .onTapGesture(count: 2) {
+        .onTapGesture {
             playSelectedTrack()
         }
         #else
@@ -319,6 +321,14 @@ struct TrackRow: View {
         else if isPlayable { onPlay() }
     }
 
+    private func playOrToggleTrack() {
+        if isCurrent {
+            player.togglePlayPause()
+        } else {
+            playSelectedTrack()
+        }
+    }
+
     @ViewBuilder
     private var artwork: some View {
         #if os(iOS)
@@ -329,17 +339,23 @@ struct TrackRow: View {
         .disabled(!isPlayable)
         .accessibilityLabel("播放：\(track.name)")
         #else
-        if track.album.id != 0, !track.album.name.isEmpty {
-            Button {
-                openDestination(.album(track.album.id))
-            } label: {
-                artworkImage
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("打开专辑：\(track.album.name)")
-        } else {
+        Button(action: playOrToggleTrack) {
             artworkImage
+                .overlay {
+                    if isHovering && isPlayable {
+                        ZStack {
+                            Color.black.opacity(0.45)
+                            Image(systemName: isCurrent && playback.snapshot.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                    }
+                }
         }
+        .buttonStyle(.plain)
+        .disabled(!isPlayable)
+        .accessibilityLabel(isCurrent && playback.snapshot.isPlaying ? "暂停：\(track.name)" : "播放：\(track.name)")
         #endif
     }
 

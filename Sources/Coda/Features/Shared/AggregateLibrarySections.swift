@@ -60,6 +60,7 @@ enum LibraryPlaylistLayout: String, CaseIterable, Identifiable {
 /// Every playlist of one platform, as a grid.
 struct PlatformPlaylistsView: View {
     let provider: MusicProvider
+    @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
@@ -82,7 +83,7 @@ struct PlatformPlaylistsView: View {
                 } else {
                     CardGrid {
                         ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                            Button { openDestination(.playlist(playlist.id)) } label: {
                                 PlaylistCoverCard(playlist: playlist, badge: provider,
                                                   badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                             }

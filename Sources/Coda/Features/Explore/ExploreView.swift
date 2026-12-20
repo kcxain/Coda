@@ -69,6 +69,7 @@ struct ToplistCoverCard: View {
 /// All charts of one platform, opened from its shelf header on the charts page.
 struct ProviderToplistsView: View {
     let provider: MusicProvider
+    @Environment(\.openDestination) private var openDestination
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var model = HomeViewModel.aggregateToplists
 
@@ -83,7 +84,7 @@ struct ProviderToplistsView: View {
                 if let charts = model.toplistsByProvider[provider], !charts.isEmpty {
                     CardGrid {
                         ForEach(charts) { toplist in
-                            NavigationLink(value: Destination.playlist(toplist.id)) {
+                            Button { openDestination(.playlist(toplist.id)) } label: {
                                 ToplistCoverCard(toplist: toplist)
                             }
                             .buttonStyle(.cardPress)

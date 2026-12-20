@@ -14,6 +14,7 @@ struct HomeBrowseView: View {
 
     let kind: Kind
     private let player = PlayerService.shared
+    @Environment(\.openDestination) private var openDestination
     @State private var albums: [AlbumSummary] = []
     @State private var artists: [ArtistSummary] = []
     @State private var isLoading = false
@@ -29,9 +30,13 @@ struct HomeBrowseView: View {
                     switch kind {
                     case .albums:
                         ForEach(albums) { album in
-                            NavigationLink(value: Destination.album(album.id)) {
+                            Button { openDestination(.album(album.id)) } label: {
                                 CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                              title: album.name, subtitle: album.artistName) {
+                                              title: album.name, subtitle: album.artistName)
+                            }
+                            .buttonStyle(.cardPress)
+                            .contextMenu {
+                                Button("播放专辑", systemImage: "play.fill") {
                                     Task {
                                         if let detail = try? await MusicLibrary.album(id: album.id) {
                                             player.play(tracks: detail.songs, source: .album(album.id),
@@ -40,11 +45,10 @@ struct HomeBrowseView: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.cardPress)
                         }
                     case .artists:
                         ForEach(artists) { artist in
-                            NavigationLink(value: Destination.artist(artist.id)) {
+                            Button { openDestination(.artist(artist.id)) } label: {
                                 VStack(spacing: Theme.Spacing.small) {
                                     CachedAsyncImage(url: artist.picUrl?.resizedImageURL(384))
                                         .aspectRatio(1, contentMode: .fit)

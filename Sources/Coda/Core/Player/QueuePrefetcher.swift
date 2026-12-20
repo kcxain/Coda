@@ -190,6 +190,9 @@ final class QueuePrefetcher {
             guard !held else { return }
             visitedTrackIDs.insert(track.id)
             if isDownloaded(track.id) { continue }
+            // Skip prefetching multi-hour long-form videos/concerts (> 20 min) so
+            // background prefetch never pulls 150–300 MB into disk cache or RAM.
+            if track.duration > 20 * 60 { continue }
             do {
                 if let cached = try await cache.entry(for: track.id, goal: Self.goal(request.quality)) {
                     guard isCurrent(ticket) else { return }
@@ -253,11 +256,11 @@ final class QueuePrefetcher {
             var urlRequest = URLRequest(url: NeteaseCDNHost.preferred(for: remoteURL))
             urlRequest.allowsExpensiveNetworkAccess = false
             urlRequest.allowsConstrainedNetworkAccess = false
+            for (field, value) in EncryptedAudio.downloadHeaders(for: remoteURL) {
+                urlRequest.setValue(value, forHTTPHeaderField: field)
+            }
             if lock != nil {
                 urlRequest.setValue(EncryptedAudio.userAgent, forHTTPHeaderField: "User-Agent")
-                for (field, value) in EncryptedAudio.downloadHeaders(for: remoteURL) {
-                    urlRequest.setValue(value, forHTTPHeaderField: field)
-                }
             }
             let (downloaded, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
             let http = response as? HTTPURLResponse

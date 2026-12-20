@@ -215,6 +215,11 @@ final class YouTubeMusicPlatform: MusicPlatform,
         Task { await client.setSession(nil) }
     }
 
+    func clearTransientCache() {
+        let client = self.client
+        Task { await client.invalidateCaches() }
+    }
+
     func makeQRLogin() -> PlatformQRLogin? {
         YouTubeMusicLogin()
     }

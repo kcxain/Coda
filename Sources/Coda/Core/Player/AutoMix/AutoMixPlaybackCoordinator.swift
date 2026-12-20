@@ -115,6 +115,8 @@ final class AutoMixPlaybackCoordinator {
         }
         let nextAttempt = Attempt(outgoingTrackID: outgoing.id, incomingTrackID: incoming.id)
         let outgoingDuration = max(outgoingDuration, outgoing.duration)
+        // Skip BeatNet full-track download & PCM analysis on long-form concerts/podcasts (> 20 min).
+        if outgoingDuration > 20 * 60 || incoming.duration > 20 * 60 { return }
         let remaining = max(outgoingDuration - outgoingProgress, 0)
 
         if let attempt, attempt != nextAttempt { cancel() }

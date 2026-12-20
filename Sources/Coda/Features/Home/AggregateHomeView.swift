@@ -448,6 +448,7 @@ enum AggregatePage: Hashable {
 struct AggregatePageView: View {
     let page: AggregatePage
     @ObservedObject private var model = AggregateHomeModel.shared
+    @Environment(\.openDestination) private var openDestination
 
     private var home: AggregateProviderHome? { model.home(of: page.provider) }
 
@@ -498,19 +499,19 @@ struct AggregatePageView: View {
         switch page {
         case .albums:
             ForEach(home?.albums ?? []) { album in
-                NavigationLink(value: Destination.album(album.id)) {
+                Button { openDestination(.album(album.id)) } label: {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name, subtitle: album.artistName)
                 }
                 .buttonStyle(.cardPress)
             }
         case .artists:
             ForEach(home?.artists ?? []) { artist in
-                NavigationLink(value: Destination.artist(artist.id)) { ProfileDetailArtistCardBody(artist: artist) }
+                Button { openDestination(.artist(artist.id)) } label: { ProfileDetailArtistCardBody(artist: artist) }
                     .buttonStyle(.cardPress)
             }
         case .discovery(_, let slot):
             ForEach(home?.playlists(in: slot) ?? []) { playlist in
-                NavigationLink(value: Destination.playlist(playlist.id)) {
+                Button { openDestination(.playlist(playlist.id)) } label: {
                     PlaylistCoverCard(playlist: playlist, subtitle: playlist.copywriter ?? playlist.creator?.nickname)
                 }
                 .buttonStyle(.cardPress)

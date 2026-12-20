@@ -214,8 +214,12 @@ private struct FeaturedCardSurface: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        content.clipShape(shape)
+        let clipped = content.clipShape(shape)
             .overlay { shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
-            .drawingGroup()
+        #if os(macOS)
+        clipped
+        #else
+        clipped.drawingGroup()
+        #endif
     }
 }

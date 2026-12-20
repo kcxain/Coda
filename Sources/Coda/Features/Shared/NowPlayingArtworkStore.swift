@@ -50,13 +50,17 @@ final class NowPlayingArtworkStore: ObservableObject {
             }
             .store(in: &cancellables)
         #if os(macOS)
-        player.$showNowPlaying
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] shown in
-                self?.setFullScreenArtworkNeeded(shown)
-            }
-            .store(in: &cancellables)
+        Publishers.CombineLatest(
+            player.$showNowPlaying.removeDuplicates(),
+            MainWindowVisibility.shared.$isVisible.removeDuplicates()
+        )
+        .map { $0 && $1 }
+        .removeDuplicates()
+        .dropFirst()
+        .sink { [weak self] shown in
+            self?.setFullScreenArtworkNeeded(shown)
+        }
+        .store(in: &cancellables)
         #endif
     }
 

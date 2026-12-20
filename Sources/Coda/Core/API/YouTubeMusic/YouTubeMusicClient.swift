@@ -513,9 +513,13 @@ actor YouTubeMusicClient {
         let data = try await post(path: path, body: body, clientKind: clientKind, write: false, cursor: cursor)
         if ttl > 0 {
             responseCache[key] = (Date().addingTimeInterval(ttl), data)
-            if responseCache.count > 24 {
+            if responseCache.count > 12 {
                 let now = Date()
                 responseCache = responseCache.filter { $0.value.until > now }
+                if responseCache.count > 12 {
+                    let overflow = responseCache.sorted { $0.value.until < $1.value.until }.prefix(responseCache.count - 12)
+                    for (k, _) in overflow { responseCache.removeValue(forKey: k) }
+                }
             }
         }
         return data

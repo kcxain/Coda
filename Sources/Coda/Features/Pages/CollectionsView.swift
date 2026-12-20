@@ -313,6 +313,7 @@ enum LibrarySection: Hashable {
 
 struct LibrarySectionView: View {
     let section: LibrarySection
+    @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @State private var isLoading = true
 
@@ -346,21 +347,21 @@ struct LibrarySectionView: View {
                         switch section {
                         case .createdPlaylists, .subscribedPlaylists:
                             ForEach(playlists) { playlist in
-                                NavigationLink(value: Destination.playlist(playlist.id)) {
+                                Button { openDestination(.playlist(playlist.id)) } label: {
                                     PlaylistCoverCard(playlist: playlist, badge: account.provider,
                                                       badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .albums:
                             ForEach(account.likedAlbums) { album in
-                                NavigationLink(value: Destination.album(album.id)) {
+                                Button { openDestination(.album(album.id)) } label: {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
                                                   title: album.name, subtitle: album.artistName)
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .artists:
                             ForEach(account.likedArtists) { artist in
-                                NavigationLink(value: Destination.artist(artist.id)) {
+                                Button { openDestination(.artist(artist.id)) } label: {
                                     ProfileDetailArtistCardBody(artist: artist)
                                 }.buttonStyle(.interactiveCard)
                             }

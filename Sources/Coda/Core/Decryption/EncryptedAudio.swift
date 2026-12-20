@@ -307,7 +307,9 @@ enum EncryptedAudio {
         if host.contains("qq.com") || host.contains("qqmusic") {
             return ["Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"]
         }
-        if host.hasSuffix("bilivideo.com") || host.hasSuffix("bilivideo.cn") || host.hasSuffix("bilivideo.net") {
+        if host.hasSuffix("bilivideo.com") || host.hasSuffix("bilivideo.cn") || host.hasSuffix("bilivideo.net")
+            || host.hasSuffix("szbdyd.com") || host.hasSuffix("akamaized.net") || host.hasSuffix("hdslb.com")
+            || url.path.contains("/upgcxcode/") {
             return [
                 "Referer": "https://www.bilibili.com/",
                 "Origin": "https://www.bilibili.com",

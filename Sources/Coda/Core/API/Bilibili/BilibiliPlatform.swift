@@ -173,6 +173,10 @@ final class BilibiliPlatform: MusicPlatform {
         Task { await client.setSession(nil) }
     }
 
+    func clearTransientCache() {
+        Task { await client.clearTransientCache() }
+    }
+
     func makeQRLogin() -> PlatformQRLogin? {
         BilibiliQRLogin(client: client)
     }

@@ -310,6 +310,7 @@ enum ArtistSection: String, Hashable {
 struct ArtistSectionView: View {
     let artistID: Int
     let section: ArtistSection
+    @Environment(\.openDestination) private var openDestination
     @State private var artistName: String?
     @State private var songs: [Track] = []
     @State private var albums: [AlbumSummary] = []
@@ -330,13 +331,13 @@ struct ArtistSectionView: View {
                     CardGrid {
                         if section == .similar {
                             ForEach(artists) { artist in
-                                NavigationLink(value: Destination.artist(artist.id)) {
+                                Button { openDestination(.artist(artist.id)) } label: {
                                     ProfileDetailArtistCardBody(artist: artist)
                                 }.buttonStyle(.interactiveCard)
                             }
                         } else {
                             ForEach(albums) { album in
-                                NavigationLink(value: Destination.album(album.id)) {
+                                Button { openDestination(.album(album.id)) } label: {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
                                                   title: album.name, subtitle: album.publishYear)
                                 }.buttonStyle(.interactiveCard)
