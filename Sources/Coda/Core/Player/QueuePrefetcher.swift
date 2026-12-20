@@ -77,12 +77,7 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
-         download: @escaping Downloader = { request in
-             let session = NetworkProxyPolicy.policy(for: request.url) == .direct
-                 ? NativePlatformHTTP.directDownloadSession
-                 : URLSession.shared
-             return try await session.download(for: request)
-         },
+         download: @escaping Downloader = { try await NativePlatformHTTP.downloadSession.download(for: $0) },
          completion: @escaping (Track) async -> Void = QueuePrefetcher.keepPlaybackData) {
         self.cache = cache
         self.limits = limits

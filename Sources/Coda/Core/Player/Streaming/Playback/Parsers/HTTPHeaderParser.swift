@@ -75,11 +75,13 @@ struct HTTPHeaderParser: HTTPHeaderParsing {
             metadataStep = intValue
         }
 
+        let acceptsRanges = value(forHTTPHeaderField: HeaderField.acceptRanges, in: input)?
+            .lowercased().contains("bytes") == true
         return HTTPHeaderParserOutput(
             fileLength: fileLength,
             typeId: typeId,
             metadataStep: metadataStep,
-            seekable: input.statusCode == 206
+            seekable: input.statusCode == 206 || acceptsRanges
         )
     }
 }

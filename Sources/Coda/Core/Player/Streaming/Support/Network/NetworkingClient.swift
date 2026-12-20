@@ -59,7 +59,6 @@ extension URLSessionConfiguration {
 
 final class NetworkingClient {
     let session: URLSession
-    private let directSession: URLSession?
     weak var delegate: NetworkSessionDelegate?
     let networkQueue: DispatchQueue
     private let httpDataSink: ((HTTPAudioDataChunk) -> Void)?
@@ -77,15 +76,6 @@ final class NetworkingClient {
         let delegateQueue = operationQueue(underlyingQueue: networkQueue)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
         self.session = session
-        // Bypass system proxy for QQ Music & Bilibili streams while keeping system proxy
-        // for YouTube Music & Google media. Skip when tests inject custom URLProtocol classes.
-        if (configuration.protocolClasses ?? []).isEmpty {
-            let directConfig = URLSessionConfiguration.networkingConfiguration
-            NetworkProxyPolicy.apply(.direct, to: directConfig)
-            self.directSession = URLSession(configuration: directConfig, delegate: delegate, delegateQueue: delegateQueue)
-        } else {
-            self.directSession = nil
-        }
         self.delegate = delegate
         self.networkQueue = networkQueue
         delegate.taskProvider = self
@@ -93,14 +83,6 @@ final class NetworkingClient {
 
     deinit {
         session.finishTasksAndInvalidate()
-        directSession?.finishTasksAndInvalidate()
-    }
-
-    private func session(for request: URLRequest) -> URLSession {
-        if let directSession, NetworkProxyPolicy.policy(for: request.url) == .direct {
-            return directSession
-        }
-        return session
     }
 
     /// Creates a data stream for the given `URLRequest`
@@ -122,7 +104,7 @@ final class NetworkingClient {
     @discardableResult
     func task(request: URLRequest, completion: @escaping (Result<Data, Error>) -> Void) -> URLSessionDataTask {
         let sink = httpDataSink
-        let task = session(for: request).dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
             if let error {
                 completion(Result<Data, Error>.failure(error))
                 return
@@ -147,7 +129,7 @@ final class NetworkingClient {
     private func setupRequest(_ stream: NetworkDataStream, request: URLRequest) {
         tasksLock.lock(); defer { tasksLock.unlock() }
         guard !stream.isCancelled else { return }
-        let task = stream.task(for: request, using: session(for: request))
+        let task = stream.task(for: request, using: session)
         tasks[stream] = task
     }
 }

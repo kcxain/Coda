@@ -109,7 +109,7 @@ actor BilibiliClient {
     private let session: URLSession
     private let noRedirectDelegate = NoRedirectSessionDelegate()
     private lazy var noRedirectSession: URLSession = NativePlatformHTTP.makeEphemeralSession(
-        requestTimeout: 10, resourceTimeout: 15, proxyPolicy: .direct, delegate: noRedirectDelegate
+        requestTimeout: 10, resourceTimeout: 15, delegate: noRedirectDelegate
     )
 
     private var sessionCredentials: [String: String] = [:]
@@ -121,15 +121,9 @@ actor BilibiliClient {
     private var preferredHosts: [String: Int] = [:]
     private var lastStreamHost: [String: (host: String, until: Date)] = [:]
 
-    private let audioCacheDir: URL = {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CodaBilibiliAudio", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }()
-
     init() {
         self.session = NativePlatformHTTP.makeEphemeralSession(
-            requestTimeout: 15, resourceTimeout: 30, proxyPolicy: .direct
+            requestTimeout: 15, resourceTimeout: 30
         )
     }
 
@@ -708,12 +702,13 @@ actor BilibiliClient {
     }
 
     /// Resolves a playable URL for `stream`:
-    /// 1. Probes CDN URLs with the exact same `Referer`/`Origin`/`User-Agent` headers that
-    ///    `RemoteAudioSource` sends, enabling instant incremental HTTP streaming (0 MB whole-file
-    ///    RAM spike, works even for multi-hour 8K concerts).
-    /// 2. Only for short (`<= 16 MB`) fragmented AAC tracks with Apple's roll-recovery + elst
-    ///    duration quirk, downloads to a disk-backed temp file (`URLSession.download`) and remuxes
-    ///    to ADTS `.aac` so CoreAudio gets exact duration & seeking.
+    /// 1. Fast path (matching Bilibili Web speed): picks the best non-expired, non-penalized
+    ///    CDN URL (preferring official `upos` hosts over `mcdn` PCDN) and hands it straight to
+    ///    `RemoteAudioSource` with ZERO extra probe or whole-file download round-trips.
+    ///    Fragmented MP4 (`fMP4` / `mvex` + `sidx`) duration and seeking are handled natively
+    ///    by `MP4FragmentedStreamInfo` + `AudioFileStreamProcessor`.
+    /// 2. Fallback: probes backup CDN hosts / iPhone PlayViewUnite only if the primary hosts
+    ///    were previously penalized or expired.
     func resolvePlayableAudio(
         stream: BilibiliAudioStream,
         allStreams: [BilibiliAudioStream],
@@ -724,41 +719,50 @@ actor BilibiliClient {
         let streamKey = "\(bvid):\(cid):\(stream.quality.rawValue)"
         let recent = lastStreamHost[streamKey]
         let previousHost = (recent != nil && recent!.until > Date()) ? recent!.host : nil
+        let now = Date().timeIntervalSince1970
 
-        // 1. Try direct authenticated HTTP streaming on the primary stream and fallbacks.
+        // 1. Instant direct path: hand the best fresh, healthy CDN URL directly to RemoteAudioSource.
         let candidates = fallbackCandidates(primary: stream, allStreams: allStreams)
         for candidate in candidates {
-            try Task.checkCancellation()
-            switch await probeDirectStream(stream: candidate, previousHost: previousHost) {
-            case .direct(let resolved):
-                rememberHost(streamKey: streamKey, url: resolved.url)
-                return resolved
-            case .needsADTSRemux(let urlString, _):
-                if let remuxed = await downloadAndRemuxShortAAC(
-                    urlString: urlString,
-                    stream: candidate,
-                    bvid: bvid,
-                    cid: cid
-                ) {
-                    return remuxed
+            let ranked = candidate.urls
+                .filter { Self.urlDeadline($0) > now + 90 }
+                .sorted { a, b in
+                    let ha = URL(string: a)?.host?.lowercased() ?? ""
+                    let hb = URL(string: b)?.host?.lowercased() ?? ""
+                    let ra = (preferredHosts[ha] ?? 0) - (ha == previousHost ? 10 : 0) - (ha.contains(".mcdn.") ? 1 : 0)
+                    let rb = (preferredHosts[hb] ?? 0) - (hb == previousHost ? 10 : 0) - (hb.contains(".mcdn.") ? 1 : 0)
+                    return ra > rb
                 }
-                // If remux fails or is cancelled, fall back to direct streaming if not cancelled.
-                try Task.checkCancellation()
-                let bitrate = candidate.bitrate
+            if let fastURL = ranked.first(where: { urlString in
+                let host = URL(string: urlString)?.host?.lowercased() ?? ""
+                return (preferredHosts[host] ?? 0) >= 0 && host != previousHost
+            }) {
+                rememberHost(streamKey: streamKey, url: fastURL)
+                let estSize = candidate.expectedSize
+                    ?? (candidate.durationMS > 0 && candidate.bitrate > 0
+                        ? Int((Double(candidate.bitrate) * Double(candidate.durationMS) / 8000.0).rounded())
+                        : 0)
                 return BilibiliResolvedAudio(
-                    url: urlString,
+                    url: fastURL,
                     durationMS: candidate.durationMS,
-                    bitrate: bitrate,
-                    size: candidate.expectedSize ?? 0,
+                    bitrate: candidate.bitrate,
+                    size: estSize,
                     format: candidate.formatExtension,
                     quality: candidate.quality
                 )
-            case .unavailable:
-                continue
             }
         }
 
-        // 2. Last-resort fallback: try iPhone PlayViewUnite alternate CDN URLs for AAC.
+        // 2. Fallback probe path when all hosts were penalized or retried.
+        for candidate in candidates {
+            try Task.checkCancellation()
+            if case .direct(let resolved) = await probeDirectStream(stream: candidate, previousHost: previousHost) {
+                rememberHost(streamKey: streamKey, url: resolved.url)
+                return resolved
+            }
+        }
+
+        // 3. Last-resort fallback: try iPhone PlayViewUnite alternate CDN URLs for AAC.
         if stream.codec == .aac {
             let mobileTracks = await fetchIPhoneAudioTracks(bvid: bvid, cid: cid, aid: aid, durationMS: stream.durationMS)
             if let mobile = mobileTracks.first(where: { $0.id == stream.id }) {
@@ -782,7 +786,6 @@ actor BilibiliClient {
 
     private enum ProbeOutcome {
         case direct(BilibiliResolvedAudio)
-        case needsADTSRemux(urlString: String, totalSize: Int)
         case unavailable
     }
 
@@ -826,12 +829,12 @@ actor BilibiliClient {
                 return ra > rb
             }
 
-        for urlString in validURLs {
+        for urlString in validURLs.prefix(3) {
             if Task.isCancelled { return .unavailable }
             let host = URL(string: urlString)?.host ?? ""
             let outcome = await probeAuthenticated(urlString: urlString, stream: stream)
             switch outcome {
-            case .direct, .needsADTSRemux:
+            case .direct:
                 preferredHosts[host] = 1
                 return outcome
             case .unavailable:
@@ -871,14 +874,6 @@ actor BilibiliClient {
             return .unavailable
         }
 
-        // Only short AAC tracks (<= 16 MB) with Apple's fragmented roll-recovery + elst layout
-        // benefit from local ADTS remuxing; multi-hour concerts & FLAC/Dolby stream directly.
-        if stream.codec == .aac,
-           totalSize <= BilibiliADTSConverter.maxBytes,
-           BilibiliADTSConverter.detectAppleLayout(head) != nil {
-            return .needsADTSRemux(urlString: urlString, totalSize: totalSize)
-        }
-
         let bitrate = stream.durationMS > 0 ? Int((Double(totalSize) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
         return .direct(BilibiliResolvedAudio(
             url: urlString,
@@ -888,84 +883,6 @@ actor BilibiliClient {
             format: stream.formatExtension,
             quality: stream.quality
         ))
-    }
-
-    private func downloadAndRemuxShortAAC(
-        urlString: String,
-        stream: BilibiliAudioStream,
-        bvid: String,
-        cid: String
-    ) async -> BilibiliResolvedAudio? {
-        let baseKey = "\(bvid)_\(cid)_\(stream.id)"
-        let target = audioCacheDir.appendingPathComponent("\(baseKey).aac")
-        if FileManager.default.fileExists(atPath: target.path),
-           let attrs = try? FileManager.default.attributesOfItem(atPath: target.path),
-           let size = attrs[.size] as? Int, size >= 4096 {
-            let bitrate = stream.durationMS > 0 ? Int((Double(size) * 8000.0 / Double(stream.durationMS)).rounded()) : stream.bitrate
-            return BilibiliResolvedAudio(
-                url: target.absoluteString,
-                durationMS: stream.durationMS,
-                bitrate: bitrate,
-                size: size,
-                format: "aac",
-                quality: stream.quality
-            )
-        }
-
-        guard let url = URL(string: urlString) else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue(BilibiliConstants.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(BilibiliConstants.siteURL, forHTTPHeaderField: "Referer")
-        req.setValue(BilibiliConstants.originURL, forHTTPHeaderField: "Origin")
-        for (field, value) in EncryptedAudio.downloadHeaders(for: url) {
-            req.setValue(value, forHTTPHeaderField: field)
-        }
-
-        // Stream directly to a disk-backed temp file instead of buffering chunks in RAM.
-        guard let (tempURL, response) = try? await session.download(for: req),
-              let http = response as? HTTPURLResponse else {
-            return nil
-        }
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        guard (http.statusCode == 200 || http.statusCode == 206),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
-              let size = attrs[.size] as? Int,
-              size >= 4096, size <= BilibiliADTSConverter.maxBytes,
-              let data = try? Data(contentsOf: tempURL, options: .mappedIfSafe),
-              Self.isValidAudioInit(data, codec: .aac),
-              let adts = BilibiliADTSConverter.convertToADTS(data, expectedDurationMS: stream.durationMS) else {
-            return nil
-        }
-
-        pruneAudioCacheIfNeeded()
-        guard (try? adts.audio.write(to: target, options: .atomic)) != nil else { return nil }
-        let bitrate = adts.durationMS > 0 ? Int((Double(adts.audio.count) * 8000.0 / Double(adts.durationMS)).rounded()) : stream.bitrate
-        return BilibiliResolvedAudio(
-            url: target.absoluteString,
-            durationMS: adts.durationMS,
-            bitrate: bitrate,
-            size: adts.audio.count,
-            format: "aac",
-            quality: stream.quality
-        )
-    }
-
-    private func pruneAudioCacheIfNeeded(maxFiles: Int = 12) {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: audioCacheDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: .skipsHiddenFiles
-        ), urls.count >= maxFiles else { return }
-        let sorted = urls.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return da < db
-        }
-        for file in sorted.prefix(urls.count - maxFiles + 1) {
-            try? FileManager.default.removeItem(at: file)
-        }
     }
 
     private static func parseTotalSize(contentRange: String, expectedPrefix: String) -> Int? {
@@ -1162,211 +1079,3 @@ private enum ProtobufLite {
     }
 }
 
-// MARK: - Fragmented MP4 AAC → ADTS Remuxer (Port of adts.ts)
-
-private enum BilibiliADTSConverter {
-    static let maxBytes = 16 * 1024 * 1024
-
-    struct Layout {
-        let fragments: Int
-        let track: UInt32
-        let rate: UInt32
-        let step: UInt32
-        let sampleRateIndex: Int
-        let channels: Int
-    }
-
-    private struct MP4Box {
-        let name: String
-        let offset: Int
-        let body: [UInt8]
-    }
-
-    private static func u32(_ b: [UInt8], _ i: Int) -> UInt32? {
-        guard i >= 0, i + 4 <= b.count else { return nil }
-        return (UInt32(b[i]) << 24) | (UInt32(b[i + 1]) << 16) | (UInt32(b[i + 2]) << 8) | UInt32(b[i + 3])
-    }
-
-    private static func boxes(_ b: [UInt8], prefix: Bool = false) -> [MP4Box]? {
-        var rows: [MP4Box] = []
-        var i = 0
-        while i < b.count {
-            if prefix && i + 8 > b.count { break }
-            guard let n32 = u32(b, i), n32 >= 8, rows.count < 1024 else { return nil }
-            let n = Int(n32)
-            if prefix && i + n > b.count { break }
-            guard i + n <= b.count else { return nil }
-            let name = String(bytes: b[(i + 4)..<(i + 8)], encoding: .isoLatin1) ?? ""
-            rows.append(MP4Box(name: name, offset: i, body: Array(b[(i + 8)..<(i + n)])))
-            i += n
-        }
-        return rows
-    }
-
-    private static func one(_ b: [UInt8], _ name: String) -> [UInt8]? {
-        guard let all = boxes(b) else { return nil }
-        let matches = all.filter { $0.name == name }
-        return matches.count == 1 ? matches[0].body : nil
-    }
-
-    private static func descriptor(_ b: [UInt8], _ start: Int, tag: UInt8) -> [UInt8]? {
-        var i = start
-        guard i < b.count, b[i] == tag else { return nil }
-        i += 1
-        var len = 0
-        for _ in 0..<4 {
-            guard i < b.count else { return nil }
-            let v = b[i]
-            i += 1
-            len = len * 128 + Int(v & 0x7F)
-            if v < 0x80 {
-                guard i + len <= b.count else { return nil }
-                return Array(b[i..<(i + len)])
-            }
-        }
-        return nil
-    }
-
-    static func detectAppleLayout(_ data: Data) -> Layout? {
-        let head = Array(data.prefix(4096))
-        guard let top = boxes(head, prefix: true),
-              let moov = top.first(where: { $0.name == "moov" })?.body,
-              let sidx = top.first(where: { $0.name == "sidx" })?.body,
-              !sidx.isEmpty, sidx[0] <= 1 else { return nil }
-        let pos = sidx[0] != 0 ? 28 : 20
-        guard let fragRaw = u32(sidx, pos) else { return nil }
-        let fragments = Int(fragRaw & 0xFFFF)
-        guard fragments > 1, sidx.count == pos + 4 + fragments * 12 else { return nil }
-
-        guard let trak = one(moov, "trak"),
-              let mdia = one(trak, "mdia"),
-              let minf = one(mdia, "minf"),
-              let stbl = one(minf, "stbl"),
-              let sgpd = one(stbl, "sgpd"),
-              u32(sgpd, 4) == 0x726F6C6C, // 'roll'
-              let edts = one(trak, "edts"),
-              let elst = one(edts, "elst"),
-              u32(elst, 0) == 0, u32(elst, 4) == 1, u32(elst, 12) == 0, u32(elst, 16) == 65536,
-              let mvex = one(moov, "mvex"),
-              let trex = one(mvex, "trex"),
-              let track = u32(trex, 4),
-              let step = u32(trex, 12),
-              let mdhd = one(mdia, "mdhd"),
-              !mdhd.isEmpty, mdhd[0] <= 1,
-              track == u32(sidx, 4),
-              let rate = u32(mdhd, mdhd[0] != 0 ? 20 : 12),
-              let stsd = one(stbl, "stsd"),
-              u32(stsd, 4) == 1,
-              stsd.count > 8,
-              let sample = one(Array(stsd.dropFirst(8)), "mp4a"),
-              sample.count > 28,
-              let esds = one(Array(sample.dropFirst(28)), "esds"),
-              let es = descriptor(esds, 4, tag: 3),
-              es.count > 3, (es[2] & 0xE0) == 0,
-              let dec = descriptor(es, 3, tag: 4),
-              dec.count > 13, dec[0] == 0x40, dec[1] == 0x15,
-              let asc = descriptor(dec, 13, tag: 5),
-              asc.count >= 2 else { return nil }
-
-        let rates: [UInt32] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
-        let type = Int(asc[0] >> 3)
-        let index = Int((asc[0] & 7) << 1 | (asc[1] >> 7))
-        let channels = Int((asc[1] >> 3) & 15)
-        guard index < rates.count, channels == 1 || channels == 2 else { return nil }
-
-        if type == 5 {
-            guard asc.count >= 4 else { return nil }
-            let output = Int((asc[1] & 7) << 1 | (asc[2] >> 7))
-            guard output < rates.count,
-                  ((asc[2] >> 2) & 31) == 2, (asc[2] & 3) == 0,
-                  rates[output] == 2 * rates[index],
-                  rates[output] == rate, step == 2048 else { return nil }
-        } else {
-            guard type == 2, (asc[1] & 7) == 0, rates[index] == rate, step == 1024 else { return nil }
-        }
-        return Layout(fragments: fragments, track: track, rate: rate, step: step, sampleRateIndex: index, channels: channels)
-    }
-
-    static func convertToADTS(_ input: Data, expectedDurationMS: Int) -> (audio: Data, durationMS: Int)? {
-        guard input.count <= maxBytes, let layout = detectAppleLayout(input) else { return nil }
-        let bytes = Array(input)
-        guard let top = boxes(bytes) else { return nil }
-
-        var out = Data()
-        out.reserveCapacity(input.count + 32768)
-        var ticks: UInt64 = 0
-        var packets = 0
-        var count = 0
-        var k = 0
-        while k < top.count {
-            let m = top[k]
-            if m.name != "moof" {
-                if m.name == "mdat" { return nil }
-                k += 1
-                continue
-            }
-            guard let traf = one(m.body, "traf"),
-                  let tfhd = one(traf, "tfhd"),
-                  let tfdt = one(traf, "tfdt"),
-                  let trun = one(traf, "trun"),
-                  let flags = u32(trun, 0),
-                  let sampleCount = u32(trun, 4),
-                  let dataOffset = u32(trun, 8),
-                  u32(tfhd, 0) == 0x20000,
-                  u32(tfhd, 4) == layout.track,
-                  (flags == 0x201 || flags == 0x301),
-                  let tfdtVer = u32(tfdt, 0),
-                  (tfdtVer == 0 || (tfdtVer == 0x0100_0000 && u32(tfdt, 4) == 0)),
-                  let tfdtLow = u32(tfdt, tfdt.count - 4),
-                  UInt64(tfdtLow) == ticks,
-                  k + 1 < top.count else { return nil }
-
-            let mdat = top[k + 1]
-            k += 2
-            guard mdat.name == "mdat",
-                  m.offset + Int(dataOffset) == mdat.offset + 8 else { return nil }
-
-            let n = Int(sampleCount)
-            packets += n
-            count += 1
-            guard n > 0, packets <= 65536, count <= layout.fragments else { return nil }
-
-            var src = 0
-            var pos = 12
-            for i in 0..<n {
-                var delta = layout.step
-                if flags == 0x301 {
-                    guard let d = u32(trun, pos) else { return nil }
-                    pos += 4
-                    guard d == layout.step || (count == layout.fragments && i == n - 1 && d > 0 && d <= layout.step) else { return nil }
-                    delta = d
-                }
-                ticks += UInt64(delta)
-                guard let size32 = u32(trun, pos) else { return nil }
-                pos += 4
-                let size = Int(size32)
-                let frameLen = size + 7
-                guard size > 0, frameLen < 8192, src + size <= mdat.body.count else { return nil }
-
-                let idx = layout.sampleRateIndex
-                let ch = layout.channels
-                let header: [UInt8] = [
-                    0xFF, 0xF1,
-                    UInt8(0x40 | (idx << 2) | (ch >> 2)),
-                    UInt8(((ch & 3) << 6) | (frameLen >> 11)),
-                    UInt8((frameLen >> 3) & 0xFF),
-                    UInt8(((frameLen & 7) << 5) | 0x1F),
-                    0xFC
-                ]
-                out.append(contentsOf: header)
-                out.append(contentsOf: mdat.body[src..<(src + size)])
-                src += size
-            }
-            guard pos == trun.count, src == mdat.body.count else { return nil }
-        }
-
-        let durationMS = Int((Double(ticks) * 1000.0 / Double(layout.rate)).rounded())
-        guard count == layout.fragments, durationMS > 0, abs(durationMS - expectedDurationMS) < 1500 else { return nil }
-        return (out, durationMS)
-    }
-}

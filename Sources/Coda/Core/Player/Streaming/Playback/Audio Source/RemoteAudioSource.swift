@@ -288,7 +288,33 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
+    /// Whether this URL comes from a known modern streaming CDN that natively supports
+    /// `Range: bytes=0-` and serves fast-start / DASH / non-MP4 streams directly, so we
+    /// can open a single HTTP GET instead of spending 2 extra probe/restructure round-trips.
+    private var canOpenDirectly: Bool {
+        guard qishuiDecryptor == nil, qishuiSourceURL == nil else { return false }
+        let host = url.host?.lowercased() ?? ""
+        let ext = url.pathExtension.lowercased()
+        // Bilibili DASH (.m4s) & YouTube Music DASH (googlevideo.com) always have ftyp+moov at byte 0.
+        if ext == "m4s"
+            || host.hasSuffix("bilivideo.com") || host.hasSuffix("bilivideo.cn") || host.hasSuffix("bilivideo.net")
+            || host.hasSuffix("googlevideo.com")
+            || url.path.contains("/upgcxcode/")
+        {
+            return true
+        }
+        // QQ Music non-m4a streams (FLAC, MP3, QMC mflac/mgg, OGG) need neither probe nor MP4 restructure.
+        if (host.contains("qq.com") || host.contains("qqmusic")), ext != "m4a", ext != "mp4" {
+            return true
+        }
+        return false
+    }
+
     private func openFromStart(generation: Int) {
+        if canOpenDirectly {
+            doPerfomOpen(seek: 0, generation: generation, sendInitialRange: true)
+            return
+        }
         initialRequest(generation: generation) { [weak self] in
             guard let self else { return }
             if self.qishuiDecryptor != nil {
@@ -323,9 +349,9 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func doPerfomOpen(seek seekOffset: Int, generation: Int) {
+    private func doPerfomOpen(seek seekOffset: Int, generation: Int, sendInitialRange: Bool = false) {
         guard isCurrent(generation) else { return }
-        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
+        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset, sendInitialRange: sendInitialRange)
         streamRequest = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self, self.isCurrent(generation) else { return }
@@ -514,10 +540,7 @@ public class RemoteAudioSource: AudioStreamSource {
             var request = URLRequest(url: targetURL, timeoutInterval: 6)
             request.setValue("bytes=\(fileLength - 1024)-\(fileLength - 1)", forHTTPHeaderField: "Range")
             for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-            let probeSession = NetworkProxyPolicy.policy(for: targetURL) == .direct
-                ? NativePlatformHTTP.directDownloadSession
-                : URLSession.shared
-            guard let (data, response) = try? await probeSession.data(for: request),
+            guard let (data, response) = try? await NativePlatformHTTP.downloadSession.data(for: request),
                   let http = response as? HTTPURLResponse, http.statusCode == 206, !data.isEmpty else { return }
             if let embedded = QMCDecryptor.embeddedKey(tail: [UInt8](data), fileSize: fileLength) {
                 audioSize.write { $0 = embedded.audioSize }
@@ -567,7 +590,7 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
+    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int, sendInitialRange: Bool = false) -> URLRequest {
         var urlRequest = URLRequest(url: url)
         urlRequest.networkServiceType = .avStreaming
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -584,7 +607,7 @@ public class RemoteAudioSource: AudioStreamSource {
         }
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-        if supportsSeek, seekOffset > 0 {
+        if (supportsSeek && seekOffset > 0) || (sendInitialRange && seekOffset == 0) {
             urlRequest.addValue("bytes=\(seekOffset)-", forHTTPHeaderField: "Range")
         }
         return urlRequest

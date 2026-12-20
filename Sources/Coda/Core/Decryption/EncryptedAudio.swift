@@ -86,7 +86,6 @@ enum EncryptedAudio {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 8
-        NetworkProxyPolicy.apply(.direct, to: configuration)
         return URLSession(configuration: configuration)
     }()
 

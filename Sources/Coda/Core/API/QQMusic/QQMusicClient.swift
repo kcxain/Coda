@@ -27,9 +27,9 @@ final class QQMusicClient: @unchecked Sendable {
     private var rememberedHost: (base: String, exp: Date)?
     private var loginValidityCache: (key: String, val: MusicAccountValidity, exp: Date)?
 
-    /// Dedicated direct ephemeral session (bypasses system proxy; cookies set explicitly per call).
+    /// Dedicated ephemeral session (no URLCache; cookies set explicitly per call).
     private let session: URLSession = NativePlatformHTTP.makeEphemeralSession(
-        requestTimeout: 20, resourceTimeout: 30, proxyPolicy: .direct
+        requestTimeout: 20, resourceTimeout: 30
     )
 
     /// Callback invoked on credential renewal so `QQMusicPlatform` can persist updated cookies.
@@ -1185,7 +1185,24 @@ final class QQMusicClient: @unchecked Sendable {
         var remaining = candidates
         var outcomes: [(ProbeCandidate, ProbeResult)] = []
         let remembered = stateLock.withLock { rememberedHost }
-        if let remembered, remembered.exp > now, candidates.contains(where: { $0.base == remembered.base }) {
+        if let remembered, remembered.exp > now, let fast = candidates.first(where: { $0.base == remembered.base }) {
+            // Fast path: once a healthy QQ CDN host is remembered and we don't need to probe
+            // plain-FLAC sample rate headers, return immediately without an extra HTTP round-trip.
+            if !checksPlainFlac {
+                let enc = isEncryptedCandidate(fast)
+                return VKeyAnswer(
+                    resource: VKeyResource(
+                        url: fast.address,
+                        title: fast.title,
+                        verified: true,
+                        verifiedQuality: nil,
+                        isEncrypted: enc,
+                        ekey: fast.ekey.isEmpty ? nil : fast.ekey
+                    ),
+                    refusal: nil,
+                    loginIgnored: false
+                )
+            }
             let first = candidates.filter { $0.base == remembered.base }
             remaining = candidates.filter { $0.base != remembered.base }
             let race = await raceProbes(first)
@@ -1242,9 +1259,14 @@ final class QQMusicClient: @unchecked Sendable {
     }
 
     private func playbackOnce(songmid: String, mediaMid: String?, quality: AudioQuality) async -> PlaybackResolution {
+        // Fetch songDetail upfront (cached 30 min) when requesting high/master tiers or missing
+        // mediaMid so `definitelyLacks` immediately skips non-existent Master/Atmos/Hi-Res tiers
+        // instead of burning 2–3 futile GetEVkey RPC round-trips.
+        let needsDetailUpfront = (mediaMid == nil || mediaMid?.isEmpty == true)
+            || quality == .jymaster || quality == .sky || quality == .hires || quality == .jyeffect
         var detail: QQSongDetailInfo?
         var detailTask: Task<QQSongDetailInfo?, Never>?
-        if mediaMid == nil || mediaMid?.isEmpty == true {
+        if needsDetailUpfront {
             detail = await songDetail(songmid: songmid)
         } else {
             detailTask = Task { await self.songDetail(songmid: songmid) }

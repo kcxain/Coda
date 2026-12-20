@@ -106,7 +106,6 @@ final class QQMusicQRLogin: PlatformQRLogin {
         config.httpCookieStorage = storage
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 20
-        NetworkProxyPolicy.apply(.direct, to: config)
         let session = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
         return (session, storage)
     }
@@ -220,7 +219,7 @@ final class QQMusicQRLogin: PlatformQRLogin {
             req.setValue("https://open.weixin.qq.com/", forHTTPHeaderField: "Referer")
             let text: String
             do {
-                let (data, _) = try await NativePlatformHTTP.directDownloadSession.data(for: req)
+                let (data, _) = try await NativePlatformHTTP.downloadSession.data(for: req)
                 text = String(decoding: data, as: UTF8.self)
             } catch {
                 return .waiting

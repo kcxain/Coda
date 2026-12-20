@@ -242,7 +242,7 @@ actor YouTubeMusicClient {
 
     init(session: YouTubeMusicSession? = nil) {
         self.http = NativePlatformHTTP.makeEphemeralSession(
-            requestTimeout: 12, resourceTimeout: 20, proxyPolicy: .systemProxy
+            requestTimeout: 12, resourceTimeout: 20
         )
         self.session = session
         self.visitorData = session?.visitor ?? ""

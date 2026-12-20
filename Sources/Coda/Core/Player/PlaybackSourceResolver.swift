@@ -242,10 +242,11 @@ enum PlaybackSourceResolver {
         let enabled = await AudioSourceResolver.enabledPlatforms()
         let asksOwn = known != nil || (AudioSourceID(platform: track.provider).map(excluded.contains) != true
             && enabled.contains(track.provider))
+        let deadline = QualityRace.Deadline(after: goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
         let officialEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = asksOwn ? [{
             let official: Official
             if let known { official = known } else { official = await Self.official(box.track) }
-            return await MainActor.run {
+            let answer: QualityRace.Answer<Candidate> = await MainActor.run {
                 let url = official.data?.url.flatMap { box.track.playbackURL($0) }
                 guard url != nil, official.data?.freeTrialInfo == nil else {
                     return .failed(reason(official, url: url, track: box.track) ?? "", .official(official))
@@ -254,6 +255,27 @@ enum PlaybackSourceResolver {
                 let served = (data?.resolvedAudioQuality?.rawValue ?? data?.level).flatMap(AudioQuality.init(rawValue:))
                 return .found(.official(official), served)
             }
+            // Once the track's own platform already returned a playable stream, never stall
+            // playback 3–6 seconds waiting for other platforms to search and fail.
+            if case .found(_, let served) = answer {
+                let provider = box.track.provider
+                let instant: Bool = {
+                    if provider == .bilibili { return true }
+                    guard let served else { return false }
+                    if DownloadSourceSearch.rank(served) >= DownloadSourceSearch.rank(.lossless) { return true }
+                    if (provider == .qq || provider == .youtubeMusic),
+                       DownloadSourceSearch.rank(served) >= DownloadSourceSearch.rank(.exhigh) {
+                        return true
+                    }
+                    return false
+                }()
+                if instant {
+                    deadline.pull(to: ContinuousClock.now)
+                } else {
+                    deadline.pull(to: ContinuousClock.now + .milliseconds(600))
+                }
+            }
+            return answer
         }] : []
         let otherEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = others.map { source in
             {
@@ -264,7 +286,6 @@ enum PlaybackSourceResolver {
                 }
             }
         }
-        let deadline = QualityRace.Deadline(after: goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
         let platformCount = officialEntries.count + others.count
         guard platformCount > 0 else {
             return Resolution(failure: noSourceFailure)

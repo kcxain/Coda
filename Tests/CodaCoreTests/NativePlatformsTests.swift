@@ -94,18 +94,6 @@ struct NativePlatformsTests {
         #expect(!MusicMembership.unknown.isMember)
     }
 
-    @Test func proxyPolicyRoutesQQAndBilibiliDirectAndYouTubeViaSystemProxy() {
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://aqqmusic.tc.qq.com/test.flac")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://api.bilibili.com/x/player/wbi/playurl")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://upos-sz-mirroralib.bilivideo.com/upgcxcode/1.m4s")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://xy36x248x200x222xy.mcdn.bilivideo.cn/1.m4s")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://i1.hdslb.com/bfs/archive/x.jpg")) == .direct)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://music.youtube.com/youtubei/v1/player")) == .systemProxy)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://rr2---sn-i3b7knsd.googlevideo.com/videoplayback")) == .systemProxy)
-        #expect(NetworkProxyPolicy.policy(for: URL(string: "https://lh3.googleusercontent.com/cover")) == .systemProxy)
-    }
-
     @Test func fragmentedMP4CollectorParsesMvexSIDXAndSeekPoints() {
         func box(_ type: String, payload: Data) -> Data {
             var d = Data()

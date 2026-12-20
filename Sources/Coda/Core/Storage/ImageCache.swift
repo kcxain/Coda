@@ -73,14 +73,6 @@ actor ImageCache {
         return URLSession(configuration: configuration)
     }()
 
-    /// Direct-connect session (no system proxy, no `URLCache`) for QQ Music & Bilibili cover CDNs.
-    private static let directSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.urlCache = nil
-        NetworkProxyPolicy.apply(.direct, to: configuration)
-        return URLSession(configuration: configuration)
-    }()
-
     static let shared: ImageCache = {
         let cache = ImageCache()
         #if os(macOS)
@@ -195,10 +187,7 @@ actor ImageCache {
             let stale = resident?.image ?? exact ?? offline ?? preview
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
-            let fetchSession: URLSession = (session === Self.defaultSession && NetworkProxyPolicy.policy(for: sourceURL) == .direct)
-                ? Self.directSession
-                : session
-            guard let (data, response) = try? await fetchSession.data(for: request),
+            guard let (data, response) = try? await session.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {
