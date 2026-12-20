@@ -103,8 +103,14 @@ struct StaggeredAppearanceModifier: ViewModifier {
 }
 
 extension View {
+    @ViewBuilder
     func staggeredAppearance(index: Int, id: String) -> some View {
+        #if os(macOS)
+        // Instant appearance on desktop: avoids per-card @State + staggered spring overhead.
+        self
+        #else
         modifier(StaggeredAppearanceModifier(index: index, itemID: id))
+        #endif
     }
 }
 
@@ -113,21 +119,18 @@ extension View {
 struct SectionHeader: View {
     let title: LocalizedStringKey
     var subtitle: String?
+    var provider: MusicProvider?
     var action: (() -> Void)?
 
     @State private var isHovering = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.small) {
+        HStack(alignment: provider != nil ? .center : .firstTextBaseline, spacing: Theme.Spacing.small) {
             if let action {
                 Button(action: action) {
-                    HStack(spacing: Theme.Spacing.tight) {
-                        Text(title)
-                            .font(Theme.Typography.sectionTitle.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        DisclosureChevron()
-                            .offset(x: isHovering ? 2 : 0)
-                    }
+                    headerLabel(discloses: true)
+                        .frame(minHeight: HomeLayout.songHeaderHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.headerPress)
                 .scrollAwareHover { hovering in
@@ -135,8 +138,7 @@ struct SectionHeader: View {
                     withAnimation(AppAnimation.quick) { isHovering = hovering }
                 }
             } else {
-                Text(title)
-                    .font(Theme.Typography.sectionTitle.weight(.semibold))
+                headerLabel(discloses: false)
             }
             if let subtitle {
                 Text(subtitle)
@@ -147,6 +149,21 @@ struct SectionHeader: View {
         }
         // Usually sits right above a horizontal shelf; see aboveHorizontalScroller.
         .aboveHorizontalScroller()
+    }
+
+    private func headerLabel(discloses: Bool) -> some View {
+        HStack(spacing: Theme.Spacing.small) {
+            if let provider { PlatformMark(provider: provider, size: 24) }
+            HStack(spacing: Theme.Spacing.tight) {
+                Text(title)
+                    .font(Theme.Typography.sectionTitle.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if discloses {
+                    DisclosureChevron()
+                        .offset(x: isHovering ? 2 : 0)
+                }
+            }
+        }
     }
 }
 

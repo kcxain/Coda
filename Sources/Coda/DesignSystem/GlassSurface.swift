@@ -420,7 +420,12 @@ struct FloatingGlassCircleButton: View {
                 .font(.system(size: iconSize, weight: .semibold))
                 .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
                 .frame(width: diameter, height: diameter)
+                #if os(macOS)
+                // Interactive glass inside a plain Button label can swallow clicks on macOS 26+.
+                .modifier(FloatingGlassSurface(shape: Circle(), interactive: false))
+                #else
                 .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+                #endif
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)

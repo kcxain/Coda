@@ -235,6 +235,7 @@ actor AutoMixAudioAnalyzer {
 
     private static let maximumCachedFullTracks = 24
     private static let maximumCachedSegments = 64
+    private static let idleReleaseDelay: Duration = .seconds(60)
 
     private var cachedAnalyses: [CacheKey: AutoMixTrackAnalysis] = [:]
     private var cachedAnalysisOrder: [CacheKey] = []
@@ -244,6 +245,8 @@ actor AutoMixAudioAnalyzer {
     private var stagedSourceOrder: [Int] = []
     private var model: MLModel?
     private var featureExtractor: BeatNetFeatureExtractor?
+    private var activeAnalyses = 0
+    private var idleReleaseTask: Task<Void, Never>?
     private let stagingDirectory: URL
 
     init() {
@@ -268,9 +271,33 @@ actor AutoMixAudioAnalyzer {
     }
 
     deinit {
+        idleReleaseTask?.cancel()
         try? FileManager.default.removeItem(
             at: stagingDirectory
         )
+    }
+
+    /// Releases CoreML model and FFT extractor memory when idle or when AutoMix is disabled.
+    /// They reload transparently on the next analysis request.
+    func releaseRuntimeResources() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        model = nil
+        featureExtractor = nil
+    }
+
+    private func scheduleIdleRelease() {
+        guard activeAnalyses == 0, model != nil || featureExtractor != nil else { return }
+        idleReleaseTask?.cancel()
+        idleReleaseTask = Task {
+            do {
+                try await Task.sleep(for: Self.idleReleaseDelay)
+            } catch {
+                return
+            }
+            guard activeAnalyses == 0 else { return }
+            releaseRuntimeResources()
+        }
     }
 
     func analyzePair(
@@ -295,6 +322,14 @@ actor AutoMixAudioAnalyzer {
             cachedFullTrackOrder.removeAll { $0 == request.songID }
             cachedFullTrackOrder.append(request.songID)
             return cached
+        }
+
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        activeAnalyses += 1
+        defer {
+            activeAnalyses -= 1
+            if activeAnalyses == 0 { scheduleIdleRelease() }
         }
 
         if !request.source.url.isFileURL {
@@ -358,6 +393,7 @@ actor AutoMixAudioAnalyzer {
     }
 
     func clearCache() {
+        if activeAnalyses == 0 { releaseRuntimeResources() }
         cachedAnalyses.removeAll()
         cachedAnalysisOrder.removeAll()
         cachedFullTrackAnalyses.removeAll()

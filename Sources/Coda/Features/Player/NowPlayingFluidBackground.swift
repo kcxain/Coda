@@ -494,7 +494,17 @@ enum ArtworkFlowPreparation {
 /// A small bounded cache survives closing the player. Returning to the same cover
 /// reuses the softened GPU texture rather than competing with the transition again.
 actor ArtworkFlowTextureCache {
-    static let shared = ArtworkFlowTextureCache()
+    static let shared: ArtworkFlowTextureCache = {
+        let cache = ArtworkFlowTextureCache()
+        #if os(macOS)
+        Task { @MainActor in
+            IdleMemoryEviction.install(hiddenDelay: .seconds(5)) {
+                Task { await cache.purge() }
+            }
+        }
+        #endif
+        return cache
+    }()
     private var tasks: [String: Task<MTLTexture?, Never>] = [:]
     private var order: [String] = []
 
@@ -515,6 +525,12 @@ actor ArtworkFlowTextureCache {
             order.removeAll { $0 == key }
         }
         return texture
+    }
+
+    func purge() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        order.removeAll()
     }
 }
 
@@ -576,6 +592,7 @@ final class FluidBackgroundNativeView: PlatformView {
     }
     private var lastTime: CFTimeInterval?
     private var running = false
+    private var isConsumingSpectrum = false
     private var needsFrame = false
     private var reducedMotion = false
     private var motion = FluidBackgroundMotion()
@@ -634,20 +651,39 @@ final class FluidBackgroundNativeView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if isConsumingSpectrum { AudioSpectrum.shared.endConsuming() }
         if link != nil { RenderActivity.change("动态背景", from: true, to: false) }
         link?.invalidate()
         initialization?.cancel()
         preparation?.cancel()
     }
 
+    private func syncSpectrumConsumer() {
+        #if os(iOS)
+        let active = UIApplication.shared.applicationState != .background
+        #else
+        let active = true
+        #endif
+        let needsSpectrum = running && window != nil && active
+        guard needsSpectrum != isConsumingSpectrum else { return }
+        isConsumingSpectrum = needsSpectrum
+        if needsSpectrum {
+            AudioSpectrum.shared.beginConsuming()
+        } else {
+            AudioSpectrum.shared.endConsuming()
+        }
+    }
+
     #if os(iOS)
     @objc private func suspendRendering() {
+        syncSpectrumConsumer()
         link?.invalidate()
         link = nil
         lastTime = nil
     }
 
     @objc private func resumeRendering() {
+        syncSpectrumConsumer()
         lastTime = nil
         updateLink()
         drawFrame()
@@ -681,6 +717,7 @@ final class FluidBackgroundNativeView: PlatformView {
             }
         }
         if reduceMotion { motion.silence(); previous = nil; transitionStart = nil }
+        syncSpectrumConsumer()
         updateLink()
         if redraw { drawFrame() }
     }
@@ -702,11 +739,11 @@ final class FluidBackgroundNativeView: PlatformView {
     #if os(macOS)
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func layout() { super.layout(); layoutSurface() }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); updateLink(); drawFrame() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); syncSpectrumConsumer(); updateLink(); drawFrame() }
     #else
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     override func layoutSubviews() { super.layoutSubviews(); layoutSurface() }
-    override func didMoveToWindow() { super.didMoveToWindow(); updateLink(); drawFrame() }
+    override func didMoveToWindow() { super.didMoveToWindow(); syncSpectrumConsumer(); updateLink(); drawFrame() }
     #endif
 
     private func layoutSurface() {
@@ -716,7 +753,11 @@ final class FluidBackgroundNativeView: PlatformView {
         if surface?.frame != bounds { surface?.frame = bounds }
         CATransaction.commit()
         guard let surface, bounds.width > 0, bounds.height > 0 else { return }
+        #if os(macOS)
+        let limit: CGFloat = 640
+        #else
         let limit: CGFloat = ProcessInfo.processInfo.isLowPowerModeEnabled ? 640 : 960
+        #endif
         let fit = min(1, limit / max(bounds.width, bounds.height))
         let size = CGSize(width: max(1, (bounds.width * fit).rounded()),
                           height: max(1, (bounds.height * fit).rounded()))

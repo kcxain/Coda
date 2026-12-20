@@ -6,6 +6,8 @@ enum MusicMembership: String, Codable {
     case bodianBigVIP = "波点大会员"
     case unknown = "会员状态未知"
     case none = "非会员"
+    case premium = "Premium"
+    case member = "会员"
     case neteasePackage = "音乐包"
     case neteaseVIP = "黑胶VIP"
     case neteaseSVIP = "黑胶SVIP"

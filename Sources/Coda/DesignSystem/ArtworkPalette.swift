@@ -25,87 +25,73 @@ enum ArtworkPalette {
         return cache
     }()
 
+    nonisolated static func cached(for cacheKey: String) -> ArtworkColors? {
+        cache.object(forKey: cacheKey as NSString)?.colors
+    }
+
     @MainActor
     static func extract(from image: PlatformImage, cacheKey: String) -> ArtworkColors {
-        if let cached = cache.object(forKey: cacheKey as NSString) {
-            return cached.colors
-        }
-        let colors = compute(from: image)
+        if let cached = cached(for: cacheKey) { return cached }
+        guard let cgImage = image.cgImageRef else { return .fallback }
+        return extract(from: cgImage, cacheKey: cacheKey)
+    }
+
+    nonisolated static func extract(from cgImage: CGImage, cacheKey: String) -> ArtworkColors {
+        if let cached = cached(for: cacheKey) { return cached }
+        let colors = compute(from: cgImage)
         cache.setObject(Box(colors), forKey: cacheKey as NSString)
         return colors
     }
 
-    private static func compute(from image: PlatformImage) -> ArtworkColors {
-        guard let cgImage = image.cgImageRef else { return .fallback }
+    private nonisolated static func compute(from cgImage: CGImage) -> ArtworkColors {
         let size = 10
         let bytesPerPixel = 4
-        let bytesPerRow = bytesPerPixel * size
-        let bitsPerComponent = 8
         var rawData = [UInt8](repeating: 0, count: size * size * bytesPerPixel)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-
         guard let context = CGContext(
             data: &rawData,
             width: size,
             height: size,
-            bitsPerComponent: bitsPerComponent,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerPixel * size,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         ) else { return .fallback }
 
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
 
-        var samples: [(h: CGFloat, s: CGFloat, b: CGFloat, weight: CGFloat)] = []
-        for y in 0..<size {
-            for x in 0..<size {
-                let offset = (y * size + x) * bytesPerPixel
-                let r = CGFloat(rawData[offset]) / 255.0
-                let g = CGFloat(rawData[offset + 1]) / 255.0
-                let b_val = CGFloat(rawData[offset + 2]) / 255.0
-                let a = CGFloat(rawData[offset + 3]) / 255.0
-                guard a > 0.1 else { continue }
-
-                // Convert RGB to HSB
-                let maxC = max(r, max(g, b_val))
-                let minC = min(r, min(g, b_val))
-                let delta = maxC - minC
-
-                var h: CGFloat = 0
-                let s: CGFloat = maxC == 0 ? 0 : delta / maxC
-                let b: CGFloat = maxC
-
-                if delta > 0.00001 {
-                    if r == maxC {
-                        h = (g - b_val) / delta
-                    } else if g == maxC {
-                        h = 2 + (b_val - r) / delta
-                    } else {
-                        h = 4 + (r - g) / delta
-                    }
-                    h /= 6.0
-                    if h < 0 { h += 1.0 }
-                }
-
-                // Weight vivid mid-brightness pixels highest.
-                let weight = s * (1 - abs(b - 0.55))
-                samples.append((h, s, b, max(weight, 0.01)))
-            }
-        }
-        guard !samples.isEmpty else { return .fallback }
-
-        // Dominant hue = weighted circular mean.
+        // Dominant hue = saturation/mid-brightness-weighted circular mean.
         var sinSum: CGFloat = 0, cosSum: CGFloat = 0, weightSum: CGFloat = 0
         var satSum: CGFloat = 0, brightSum: CGFloat = 0
-        for sample in samples {
-            let angle = sample.h * 2 * .pi
-            sinSum += sin(angle) * sample.weight
-            cosSum += cos(angle) * sample.weight
-            satSum += sample.s * sample.weight
-            brightSum += sample.b * sample.weight
-            weightSum += sample.weight
+        for offset in stride(from: 0, to: rawData.count, by: bytesPerPixel) {
+            let a = CGFloat(rawData[offset + 3]) / 255.0
+            guard a > 0.1 else { continue }
+            let r = CGFloat(rawData[offset]) / 255.0
+            let g = CGFloat(rawData[offset + 1]) / 255.0
+            let bVal = CGFloat(rawData[offset + 2]) / 255.0
+            let maxC = max(r, max(g, bVal))
+            let minC = min(r, min(g, bVal))
+            let delta = maxC - minC
+
+            var h: CGFloat = 0
+            let s: CGFloat = maxC == 0 ? 0 : delta / maxC
+            if delta > 0.00001 {
+                if r == maxC { h = (g - bVal) / delta }
+                else if g == maxC { h = 2 + (bVal - r) / delta }
+                else { h = 4 + (r - g) / delta }
+                h /= 6.0
+                if h < 0 { h += 1.0 }
+            }
+
+            let weight = max(s * (1 - abs(maxC - 0.55)), 0.01)
+            let angle = h * 2 * .pi
+            sinSum += sin(angle) * weight
+            cosSum += cos(angle) * weight
+            satSum += s * weight
+            brightSum += maxC * weight
+            weightSum += weight
         }
+        guard weightSum > 0 else { return .fallback }
+
         var hue = atan2(sinSum, cosSum) / (2 * .pi)
         if hue < 0 { hue += 1 }
         let saturation = min(satSum / weightSum * 1.15, 0.72)

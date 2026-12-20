@@ -381,7 +381,15 @@ extension ScriptPlatform {
         guard has("auth@1", "getMembership") else { return (.unknown, nil) }
         let value = try await call("auth@1", "getMembership", .from(Self.credentials(of: account)))
         let name = value.string ?? value["name"]?.string ?? ""
-        let membership = MusicMembership(rawValue: name) ?? (value["isMember"]?.bool == false ? .none : .unknown)
+        let membership: MusicMembership = if let exact = MusicMembership(rawValue: name) {
+            exact
+        } else if value["isMember"]?.bool == true {
+            name.localizedCaseInsensitiveContains("premium") ? .premium : .member
+        } else if value["isMember"]?.bool == false {
+            .none
+        } else {
+            .unknown
+        }
         return (membership, value["profile"].flatMap(Self.profile))
     }
 

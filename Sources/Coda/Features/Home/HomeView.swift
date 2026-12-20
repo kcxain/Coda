@@ -315,29 +315,7 @@ struct CoverCardBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-            artwork
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                )
-                .overlay(alignment: .topTrailing) {
-                    if playCount > 0 {
-                        PlayCountBadge(count: playCount)
-                            .padding(Theme.Spacing.small)
-                    }
-                }
-                .overlay(alignment: .topLeading) {
-                    if let badge, let badgeLabel {
-                        CoverInfoBadge(provider: badge, text: badgeLabel)
-                            .padding(Theme.Spacing.small)
-                    } else if let badge {
-                        CoverPlatformMarks(providers: [badge])
-                    }
-                }
-                // One bitmap per cover instead of a masked layer stack; the
-                // play control stays outside so it remains a live control.
-                .drawingGroup()
+            cardArtwork
                 .overlay(alignment: .bottomLeading) {
                     if let onPlay, isHovering {
                         PlayOverlayButton(visible: true, action: onPlay)
@@ -366,6 +344,38 @@ struct CoverCardBody: View {
         .contentShape(Rectangle())
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
+        #endif
+    }
+
+    @ViewBuilder
+    private var cardArtwork: some View {
+        let base = artwork
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .overlay(alignment: .topTrailing) {
+                if playCount > 0 {
+                    PlayCountBadge(count: playCount)
+                        .padding(Theme.Spacing.small)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let badge, let badgeLabel {
+                    CoverInfoBadge(provider: badge, text: badgeLabel)
+                        .padding(Theme.Spacing.small)
+                } else if let badge {
+                    CoverPlatformMarks(providers: [badge])
+                }
+            }
+        #if os(macOS)
+        // Avoid per-card IOSurface/CABackingStore allocations on macOS shelves.
+        base
+        #else
+        // One bitmap per cover instead of a masked layer stack; the
+        // play control stays outside so it remains a live control.
+        base.drawingGroup()
         #endif
     }
 
@@ -426,7 +436,7 @@ struct HomeToplistsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            NavigationLink(value: Destination.toplists) {
+            Button { openDestination(.toplists) } label: {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("排行榜").font(Theme.Typography.sectionTitle.bold())
                     DisclosureChevron()

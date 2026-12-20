@@ -234,7 +234,17 @@ struct AMLLLyricsIndexEntry: Hashable, Sendable {
 /// The index is a few megabytes; it is refreshed at most daily and kept on
 /// disk, and a stale copy still serves when the network fails.
 actor AMLLLyricsIndex {
-    static let shared = AMLLLyricsIndex()
+    static let shared: AMLLLyricsIndex = {
+        let index = AMLLLyricsIndex()
+        #if os(macOS)
+        Task { @MainActor in
+            IdleMemoryEviction.install(hiddenDelay: .seconds(60)) {
+                Task { await index.evictMemoryCache() }
+            }
+        }
+        #endif
+        return index
+    }()
 
     static let urls = [
         "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
@@ -246,6 +256,10 @@ actor AMLLLyricsIndex {
     private var cached: (entries: [AMLLLyricsIndexEntry], date: Date)?
     private var loading: Task<[AMLLLyricsIndexEntry]?, Never>?
     private var lastFailure: Date?
+
+    func evictMemoryCache() {
+        cached = nil
+    }
 
     private var fileURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?

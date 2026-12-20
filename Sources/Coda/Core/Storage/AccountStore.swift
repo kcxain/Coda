@@ -146,7 +146,7 @@ final class AccountStore: ObservableObject {
         if await AggregateMode.shared.adoptBase() { return }
         bootstrapGeneration += 1
         let generation = bootstrapGeneration
-        defer { if generation == bootstrapGeneration { isBootstrapped = true } }
+        defer { if generation == bootstrapGeneration, !isBootstrapped { isBootstrapped = true } }
         guard hasAuthCookie else { applyProfile(nil, binding: nil); return }
         // A snapshot of other credentials is not shown while they are checked.
         if profileBinding != currentAuthenticationFingerprint { applyProfile(nil, binding: nil) }
@@ -200,12 +200,23 @@ final class AccountStore: ObservableObject {
         let fetchedPlaylists = try? playlists.get()
         let liked = await Self.attempt { try await MusicLibrary.likedTrackIDs(uid: uid, among: fetchedPlaylists ?? userPlaylists) }
         guard libraryRefresh.accepts(ticket), binding == currentAuthenticationFingerprint, profile?.userId == uid else { return }
-        if let fetchedPlaylists { userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover) }
+        var libraryChanged = false
+        if let fetchedPlaylists {
+            let updated = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover)
+            if updated != userPlaylists {
+                userPlaylists = updated
+                libraryChanged = true
+            }
+        }
         let fetchedLiked = try? liked.get()
         let likesSettled = mutation == mutationRevision && pendingLikes == 0 && pendingPlatformLikes.isEmpty
         if let fetchedLiked, likesSettled {
-            likedTrackIDs = Set(fetchedLiked)
-            NowPlayingManager.shared.refreshLikeState()
+            let updated = Set(fetchedLiked)
+            if updated != likedTrackIDs {
+                likedTrackIDs = updated
+                libraryChanged = true
+                NowPlayingManager.shared.refreshLikeState()
+            }
         }
         // A platform without liked songs has nothing to refresh there.
         let failures = [playlists.failure, liked.failure].compactMap { $0 }.filter {
@@ -213,15 +224,17 @@ final class AccountStore: ObservableObject {
             return !($0 is CancellationError)
         }
         success = failures.isEmpty && likesSettled
+        let nextError: String? = failures.isEmpty ? nil : failures.first?.localizedDescription
+        if sublistsError != nextError { sublistsError = nextError }
         if failures.isEmpty {
-            sublistsError = nil
             RunLog.info(.library, "\(provider.name) 资料库已刷新：\(userPlaylists.count) 个歌单，\(likedTrackIDs.count) 首喜欢")
         } else {
             RunLog.warning(.library, "\(provider.name) 资料库刷新不完整：歌单\(fetchedPlaylists == nil ? "失败" : "成功")，喜欢列表\(fetchedLiked == nil ? "失败" : "成功")（\(failures.map(RunLog.describe).joined(separator: "；"))）")
-            sublistsError = failures.first?.localizedDescription
         }
-        libraryRevision += 1
-        saveSnapshot()
+        if libraryChanged {
+            libraryRevision += 1
+            saveSnapshot()
+        }
         if provider.descriptor.keepsPlaylistsOffline { syncPlaylistContents() }
     }
 
@@ -261,7 +274,8 @@ final class AccountStore: ObservableObject {
 
     func refreshSublists(force: Bool = true) async {
         guard provider.supports(.collectionAlbums) || provider.supports(.collectionArtists), isLoggedIn else {
-            likedAlbums = []; likedArtists = []
+            if !likedAlbums.isEmpty { likedAlbums = [] }
+            if !likedArtists.isEmpty { likedArtists = [] }
             return
         }
         guard profileBinding == currentAuthenticationFingerprint else { return }
@@ -279,13 +293,14 @@ final class AccountStore: ObservableObject {
         // An expired login says so; other failures keep the generic retry hint.
         let errors: [Error?] = [albumResult.failure, artistResult.failure]
         let expiredError = errors.compactMap { $0 }.first { ($0 as? PluginError)?.code == "auth-required" }
-        sublistsError = success ? nil : expiredError?.localizedDescription ?? String(localized: "收藏加载失败，请重试")
+        let nextError = success ? nil : expiredError?.localizedDescription ?? String(localized: "收藏加载失败，请重试")
+        if sublistsError != nextError { sublistsError = nextError }
         if !success {
             let reason = errors.compactMap { $0.map(RunLog.describe) }.joined(separator: "；")
             RunLog.warning(.library, "收藏的专辑/歌手刷新失败：\(reason)")
         }
-        likedAlbums = fetchedAlbums ?? likedAlbums
-        likedArtists = fetchedArtists ?? likedArtists
+        if let fetchedAlbums, fetchedAlbums != likedAlbums { likedAlbums = fetchedAlbums }
+        if let fetchedArtists, fetchedArtists != likedArtists { likedArtists = fetchedArtists }
     }
 
     private static func attempt<T>(_ body: () async throws -> T) async -> Result<T, Error> {
@@ -406,18 +421,23 @@ final class AccountStore: ObservableObject {
         if oldID == nil, value != nil { RunLog.info(.account, "\(provider.name) 已登录，账号资料已加载") }
         else if oldID != nil, value == nil { RunLog.info(.account, "\(provider.name) 账号已登出或登录失效") }
         else if let oldID, let newID = value?.userId, oldID != newID { RunLog.info(.account, "\(provider.name) 切换为另一账号") }
-        profile = value
+        let bindingChanged = profileBinding != binding
+        if profile != value {
+            profile = value
+        } else if bindingChanged {
+            objectWillChange.send()
+        }
         profileBinding = binding
         if oldID != value?.userId {
             libraryRefresh.invalidate(); sublistsRefresh.invalidate()
             SidebarResources.resetAccount()
-            sublistsError = nil
+            if sublistsError != nil { sublistsError = nil }
             libraryRevision += 1
             cancelPlaylistSync()
-            likedTrackIDs = []
-            userPlaylists = []
-            likedAlbums = []
-            likedArtists = []
+            if !likedTrackIDs.isEmpty { likedTrackIDs = [] }
+            if !userPlaylists.isEmpty { userPlaylists = [] }
+            if !likedAlbums.isEmpty { likedAlbums = [] }
+            if !likedArtists.isEmpty { likedArtists = [] }
         }
     }
 

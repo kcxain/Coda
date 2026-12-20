@@ -883,7 +883,12 @@ struct AccountSwitcherGlassPill: View {
             .padding(.leading, 8)
             .padding(.trailing, 12)
             .frame(height: height)
+            #if os(macOS)
+            // Interactive glass inside a plain Button label can swallow clicks on macOS 26+.
+            .modifier(FloatingGlassSurface(shape: Capsule(), interactive: false))
+            #else
             .modifier(FloatingGlassSurface(shape: Capsule(), interactive: true))
+            #endif
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

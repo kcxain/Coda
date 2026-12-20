@@ -634,7 +634,9 @@ extension String {
             .contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
-    static func isQQImageHost(_ host: String) -> Bool { host == "y.gtimg.cn" || host.hasSuffix(".qpic.cn") }
+    static func isQQImageHost(_ host: String) -> Bool {
+        host == "y.gtimg.cn" || host == "qpic.cn" || host.hasSuffix(".qpic.cn")
+    }
     /// QQ photo templates: `T002R300x300M000<mid>` or the untiered `T002M000<mid>`.
     static let qqPhotoPattern = #"(T00[12])(?:R\d+x\d+)?(M000)"#
     /// Square sizes y.gtimg.cn serves for `R<n>x<n>`; 240, 384, 600, 1000… return 404.
@@ -714,10 +716,23 @@ extension URL {
 
     var localImagePixelLimit: Int? {
         let prefix = "coda-image-pixels="
-        guard String.isByteDanceImageHost(host?.lowercased() ?? ""),
-              let token = localFragmentTokens.first(where: { $0.hasPrefix(prefix) }),
+        guard let token = localFragmentTokens.first(where: { $0.hasPrefix(prefix) }),
               let limit = Int(token.dropFirst(prefix.count)), limit > 0 else { return nil }
         return limit
+    }
+
+    /// Pixel limit encoded in QQ photo URLs (`T00[12]R<w>x<h>M000`), so
+    /// `ImageCache` downsamples larger offline/cached bitmaps to the tier size.
+    var qqImagePixelLimit: Int? {
+        guard String.isQQImageHost(host?.lowercased() ?? "") else { return nil }
+        let name = lastPathComponent
+        guard name.hasPrefix("T001R") || name.hasPrefix("T002R"),
+              let end = name.range(of: "M000")?.lowerBound else { return nil }
+        let start = name.index(name.startIndex, offsetBy: 5)
+        let dims = name[start..<end].split(separator: "x", omittingEmptySubsequences: false)
+        guard dims.count == 2, let width = Int(dims[0]), let height = Int(dims[1]),
+              width > 0, height > 0 else { return nil }
+        return max(width, height)
     }
 
     var imageSourceURL: URL {

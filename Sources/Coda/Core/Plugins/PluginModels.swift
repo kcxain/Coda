@@ -41,15 +41,25 @@ enum PluginModels {
         }
         let fee = object["fee"]?.int ?? (object["vip"]?.bool == true ? 1 : 0)
         if let kind = object["kind"]?.string, !kind.isEmpty { data[kindKey] = .string(kind) }
+        let artistNames = artists.count == 1 ? artists[0].name : artists.map(\.name).joined(separator: " / ")
         return ProviderSong(
             id: Int(id) ?? 0, name: object["title"]?.string ?? object["name"]?.string ?? "",
-            artists: artists.map(\.name).joined(separator: " / "), album: albumName,
+            artists: artistNames, album: albumName,
             coverURL: url(object["coverUrl"]), duration: (object["durationMs"]?.double ?? 0) / 1000,
             reference: .plugin(provider, data), fee: fee)
     }
 
     static func songs(_ value: JSONValue?, provider: MusicProvider) -> [ProviderSong] {
         items(value).compactMap { song($0, provider: provider) }
+    }
+
+    /// Parses large song lists off the caller's actor (e.g. MainActor) to avoid frame drops.
+    static func songsOffMain(_ value: JSONValue?, provider: MusicProvider) async -> [ProviderSong] {
+        let list = items(value)
+        guard list.count >= 64 else { return list.compactMap { song($0, provider: provider) } }
+        return await Task.detached(priority: .userInitiated) {
+            list.compactMap { song($0, provider: provider) }
+        }.value
     }
 
     static func playlist(_ value: JSONValue, provider: MusicProvider) -> ProviderPlaylist? {

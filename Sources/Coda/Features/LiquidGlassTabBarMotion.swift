@@ -1,3 +1,6 @@
+#if os(macOS)
+import Combine
+#endif
 import MetalKit
 import QuartzCore
 import SwiftUI
@@ -527,7 +530,7 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
         view.framebufferOnly = true
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.enableSetNeedsDisplay = false
-        view.isPaused = false
+        view.isPaused = true
         #if os(iOS)
         view.contentScaleFactor = UIScreen.main.scale
         view.autoResizeDrawable = true
@@ -782,6 +785,47 @@ fragment float4 fmain(VOut in [[stage_in]],
 }
 """#
 
+// MARK: - Shared Metal Pipeline
+
+private final class LiquidGlassTabBarMetal: @unchecked Sendable {
+    static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    private static let preparation = Task.detached(priority: .userInitiated) { LiquidGlassTabBarMetal() }
+    static func prepared() async -> LiquidGlassTabBarMetal { await preparation.value }
+
+    let device: MTLDevice?
+    let queue: MTLCommandQueue?
+    let pipeline: MTLRenderPipelineState?
+    let sampler: MTLSamplerState?
+
+    private init() {
+        let dev = Self.device
+        device = dev
+        queue = dev?.makeCommandQueue()
+        if let dev {
+            do {
+                let lib = try dev.makeLibrary(source: liquidGlassTabBarShader, options: nil)
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = lib.makeFunction(name: "vmain")
+                desc.fragmentFunction = lib.makeFunction(name: "fmain")
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                pipeline = try dev.makeRenderPipelineState(descriptor: desc)
+            } catch {
+                pipeline = nil
+            }
+            let sd = MTLSamplerDescriptor()
+            sd.minFilter = .linear
+            sd.magFilter = .linear
+            sd.mipFilter = .linear
+            sd.sAddressMode = .clampToEdge
+            sd.tAddressMode = .clampToEdge
+            sampler = dev.makeSamplerState(descriptor: sd)
+        } else {
+            pipeline = nil
+            sampler = nil
+        }
+    }
+}
+
 // MARK: - Metal Renderer
 
 @MainActor
@@ -802,11 +846,13 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     private static let maximumPendingFrames = 2
     private var pendingFrames = 0
     private var lastSubmitTime: CFTimeInterval = 0
-    private var queue: MTLCommandQueue?
-    private var pipeline: MTLRenderPipelineState?
-    private var sampler: MTLSamplerState?
+    private var metal: LiquidGlassTabBarMetal?
+    private var metalSetupTask: Task<Void, Never>?
     private var tabTex: MTLTexture?
     private var builtKey: TextureKey?
+    #if os(macOS)
+    private var visibilityObserver: AnyCancellable?
+    #endif
 
     private var icons: [String] = []
     private var barSize: CGSize = .zero
@@ -823,11 +869,16 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     init(engine: LiquidGlassTabBarEngine) {
         self.engine = engine
-        self.device = MTLCreateSystemDefaultDevice()
+        self.device = LiquidGlassTabBarMetal.device
         super.init()
-        setupMetal()
         engine.onWake = { [weak self] in
             self?.wake()
+        }
+        metalSetupTask = Task { @MainActor [weak self] in
+            let metal = await LiquidGlassTabBarMetal.prepared()
+            guard !Task.isCancelled, let self else { return }
+            self.metal = metal
+            self.engine.wake()
         }
         #if os(iOS)
         NotificationCenter.default.addObserver(
@@ -842,10 +893,22 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        #else
+        visibilityObserver = MainWindowVisibility.shared.$isVisible
+            .removeDuplicates()
+            .sink { [weak self] visible in
+                guard let self else { return }
+                if visible {
+                    if !self.engine.isSettled { self.wake() }
+                } else {
+                    self.view?.isPaused = true
+                }
+            }
         #endif
     }
 
     deinit {
+        metalSetupTask?.cancel()
         #if os(iOS)
         NotificationCenter.default.removeObserver(self)
         #endif
@@ -853,6 +916,7 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     func attach(view: MTKView) {
         self.view = view
+        wake()
     }
 
     func updateConfig(
@@ -885,7 +949,13 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func wake() {
-        guard let view else { return }
+        guard let view, metal != nil else { return }
+        #if os(macOS)
+        guard MainWindowVisibility.shared.isVisible else {
+            view.isPaused = true
+            return
+        }
+        #endif
         if view.isPaused {
             let fps = max(60, view.preferredFramesPerSecond)
             engine.prepareForResume(frameInterval: 1.0 / Double(fps))
@@ -902,29 +972,6 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         view?.isPaused = true
     }
     #endif
-
-    private func setupMetal() {
-        guard let dev = device else { return }
-        queue = dev.makeCommandQueue()
-        do {
-            let lib = try dev.makeLibrary(source: liquidGlassTabBarShader, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "vmain")
-            desc.fragmentFunction = lib.makeFunction(name: "fmain")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try dev.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            pipeline = nil
-        }
-
-        let sd = MTLSamplerDescriptor()
-        sd.minFilter = .linear
-        sd.magFilter = .linear
-        sd.mipFilter = .linear
-        sd.sAddressMode = .clampToEdge
-        sd.tAddressMode = .clampToEdge
-        sampler = dev.makeSamplerState(descriptor: sd)
-    }
 
     private func makeTexture(w: CGFloat, h: CGFloat, scale: CGFloat, draw: (CGContext) -> Void) -> MTLTexture? {
         guard let dev = device, w > 1, h > 1 else { return nil }
@@ -971,7 +1018,7 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
             bytesPerRow: ctx.bytesPerRow
         )
         if tex.mipmapLevelCount > 1,
-           let cb = queue?.makeCommandBuffer(),
+           let cb = metal?.queue?.makeCommandBuffer(),
            let blit = cb.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: tex)
             blit.endEncoding()
@@ -1056,10 +1103,18 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        #if os(macOS)
+        guard MainWindowVisibility.shared.isVisible else {
+            view.isPaused = true
+            return
+        }
+        #endif
         let size = view.bounds.size
         guard size.width > 10, size.height > 10,
               barSize.width > 10, barSize.height > 10,
-              let pipeline, let sampler, let queue else { return }
+              let pipeline = metal?.pipeline,
+              let sampler = metal?.sampler,
+              let queue = metal?.queue else { return }
         // `currentDrawable` blocks the main thread until the layer has a free
         // drawable, which stalls the page change running beside this animation.
         // Skip the tick instead while earlier frames are still waiting to show.

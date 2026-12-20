@@ -60,7 +60,18 @@ final class PlatformCatalogStore {
         // NetEase items kept their own positive numeric IDs before plugins, and
         // saved data (likes, history, downloads, pins) still refers to them.
         if provider == .netease, let number = Int(value), number > 0 { return number }
-        let digest = SHA256.hash(data: Data("\(provider.rawValue):\(kind):\(value)".utf8))
+        var hasher = SHA256()
+        let colon: UInt8 = 0x3A
+        func feed(_ string: String) {
+            var copy = string
+            copy.withUTF8 { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        }
+        feed(provider.rawValue)
+        withUnsafeBytes(of: colon) { hasher.update(bufferPointer: $0) }
+        feed(kind)
+        withUnsafeBytes(of: colon) { hasher.update(bufferPointer: $0) }
+        feed(value)
+        let digest = hasher.finalize()
         let number = digest.prefix(7).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         return -Int(number + 1)
     }
@@ -112,10 +123,10 @@ final class PlatformCatalogStore {
             needsWriteAgain = true
             return
         }
+        guard let snapshot = loadedCatalog else { return }
         isWriting = true
         needsWriteAgain = false
         let url = self.url
-        let snapshot = self.catalog
         catalogWriter.async { [weak self] in
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -135,20 +146,34 @@ final class PlatformCatalogStore {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
     }
 
-    func register(_ song: ProviderSong) throws -> Track {
+    private func registerOne(_ song: ProviderSong, shouldPersist: Bool) -> (track: Track, changed: Bool) {
         let provider = source(song.source)
         let value = song.platformHandle
         let cloud = song.kugou?.cloud
         let isCloud = cloud != nil || song.reference.pluginData?[PluginModels.kindKey]?.string == "cloud"
         let id = Self.identifier(provider: provider, kind: isCloud ? "cloud" : "song", value: cloud.map { "\($0.ownerID):\($0.fileID):\(value)" } ?? value)
-        let mapping = provider.platform as? any PlatformSongCatalog
-        mapping?.registerReferences(of: song)
-        let changed = put(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song), \.songs, id)
         let names = (artists: [ArtistRef(id: 0, name: song.artists)],
                      album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString ?? ""))
-        let credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
-        if changed { persist() }
-        return Track(id: id, song: song, artists: credits.artists, album: credits.album)
+        var changed = false
+        let credits: (artists: [ArtistRef], album: AlbumRef)
+        if let script = provider.platform as? ScriptPlatform {
+            let resolved = script.registerReferencesAndCredits(of: song, names: names)
+            credits = (resolved.artists, resolved.album)
+            changed = resolved.catalogChanged
+        } else {
+            let mapping = provider.platform as? any PlatformSongCatalog
+            mapping?.registerReferences(of: song)
+            credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
+        }
+        if put(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song), \.songs, id) {
+            changed = true
+        }
+        if shouldPersist && changed { persist() }
+        return (Track(id: id, song: song, artists: credits.artists, album: credits.album), changed)
+    }
+
+    func register(_ song: ProviderSong) throws -> Track {
+        registerOne(song, shouldPersist: true).track
     }
 
     private static func defaultCredits(of song: ProviderSong, names: (artists: [ArtistRef], album: AlbumRef)) -> (artists: [ArtistRef], album: AlbumRef) {
@@ -200,7 +225,7 @@ final class PlatformCatalogStore {
     func restore(_ track: Track) {
         guard let song = track.platformSong else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
-        catalog.songs[track.id] = Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song)
+        put(Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song), \.songs, track.id)
     }
 
     static func preferredPlaybackMetadata(cached: ProviderSong?, incoming: ProviderSong) -> ProviderSong {
@@ -240,7 +265,18 @@ final class PlatformCatalogStore {
         return ProviderSong(id: track.id, name: track.name, artists: track.artistNames, album: track.album.name ?? "",
                             coverURL: track.album.picUrl.flatMap { URL(string: $0) }, duration: track.duration, reference: .netease, fee: track.fee)
     }
-    func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
+    func tracks(_ songs: [ProviderSong]) throws -> [Track] {
+        var anyChanged = false
+        var result: [Track] = []
+        result.reserveCapacity(songs.count)
+        for song in songs {
+            let (track, changed) = registerOne(song, shouldPersist: false)
+            if changed { anyChanged = true }
+            result.append(track)
+        }
+        if anyChanged { persist() }
+        return result
+    }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
         let pluginKind = item.reference.pluginData?[PluginModels.kindKey]?.string
         let kind = item.qishui?.radio != nil || item.qq?.isRadio == true || pluginKind == "radio" ? "radio"
@@ -253,7 +289,10 @@ final class PlatformCatalogStore {
         // the active library and must never be restored from this metadata.
         if item.source == .qishui || item.source == .bodian { metadata.isSubscribed = nil }
         var changed = put(metadata, \.playlists, id)
-        if chart { changed = catalog.charts.insert(id).inserted || changed }
+        if chart, !catalog.charts.contains(id) {
+            catalog.charts.insert(id)
+            changed = true
+        }
         if changed { persist() }
         let pluginData = item.reference.pluginData
         let playCount = pluginData?[PluginModels.playCountKey]?.int.flatMap { $0 > 0 ? $0 : nil } ?? 0
@@ -456,7 +495,8 @@ final class PlatformCatalogStore {
         let pending = catalog.pendingCreated ?? [:]
         let merged = Self.mergePendingPlaylists(remote: remote,
             pending: pending.filter { source($0.value.source) == provider }, ownerID: ownerID)
-        catalog.pendingCreated = pending.filter { source($0.value.source) != provider }.merging(merged.remaining) { _, new in new }
+        let updated = pending.filter { source($0.value.source) != provider }.merging(merged.remaining) { _, new in new }
+        if catalog.pendingCreated != updated { catalog.pendingCreated = updated }
         return merged.visible
     }
 

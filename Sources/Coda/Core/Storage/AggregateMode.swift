@@ -8,7 +8,7 @@ import Foundation
 final class AggregateMode: ObservableObject {
     static let shared = AggregateMode()
 
-    struct Library {
+    struct Library: Equatable {
         let userID: String
         var playlists: [PlaylistSummary] = []
         var likedIDs: Set<Int> = []
@@ -42,7 +42,8 @@ final class AggregateMode: ObservableObject {
         registryObserver = NotificationCenter.default.addObserver(forName: PlatformRegistry.didChange, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 let shared = AggregateMode.shared
-                shared.order = Self.normalized(shared.defaults.stringArray(forKey: Self.orderKey) ?? shared.order.map(\.rawValue))
+                let next = Self.normalized(shared.defaults.stringArray(forKey: Self.orderKey) ?? shared.order.map(\.rawValue))
+                if shared.order != next { shared.order = next }
             }
         }
     }
@@ -235,8 +236,11 @@ final class AggregateMode: ObservableObject {
                 let uid = Int(userID) ?? 0
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
-                libraries[provider]?.playlists = playlists
-                account.objectWillChange.send()
+                let initialPlaylists = provider == .netease ? playlists : playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
+                if libraries[provider]?.playlists != initialPlaylists {
+                    libraries[provider]?.playlists = initialPlaylists
+                    account.objectWillChange.send()
+                }
                 let liked: [Int]
                 if provider == .netease || provider == .qq {
                     liked = try await MusicLibrary.likedTrackIDs(uid: uid)
@@ -244,20 +248,37 @@ final class AggregateMode: ObservableObject {
                     liked = try await MusicLibrary.playlistDetail(id: list.id).playlist.tracks.map(\.id)
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
-                if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
-                if provider != .netease, let current = libraries[provider]?.playlists {
-                    let covered = current.map(PlatformCatalogStore.shared.applyingLikedCover)
-                    if covered != current { libraries[provider]?.playlists = covered }
+                var changed = false
+                if pendingLikes.isEmpty {
+                    let updatedLiked = Set(liked)
+                    if libraries[provider]?.likedIDs != updatedLiked {
+                        libraries[provider]?.likedIDs = updatedLiked
+                        changed = true
+                    }
                 }
-                libraries[provider]?.error = nil
+                if provider != .netease {
+                    let covered = playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
+                    if libraries[provider]?.playlists != covered {
+                        libraries[provider]?.playlists = covered
+                        changed = true
+                    }
+                }
+                if libraries[provider]?.error != nil {
+                    libraries[provider]?.error = nil
+                    changed = true
+                }
                 success = true
+                if changed { account.objectWillChange.send() }
             }
         } catch is CancellationError { return }
         catch {
             guard accepts(ticket, gate, provider, userID) else { return }
-            libraries[provider]?.error = error.localizedDescription
+            let message = error.localizedDescription
+            if libraries[provider]?.error != message {
+                libraries[provider]?.error = message
+                account.objectWillChange.send()
+            }
         }
-        account.objectWillChange.send()
     }
 
     private func accepts(_ ticket: PanelRefreshGate.Ticket, _ gate: PanelRefreshGate,
@@ -324,8 +345,10 @@ final class AggregateMode: ObservableObject {
     }
 
     private func set(_ trackID: Int, liked: Bool, on provider: MusicProvider) {
-        if liked { libraries[provider]?.likedIDs.insert(trackID) } else { libraries[provider]?.likedIDs.remove(trackID) }
-        account.objectWillChange.send()
+        let changed = liked
+            ? (libraries[provider]?.likedIDs.insert(trackID).inserted ?? false)
+            : (libraries[provider]?.likedIDs.remove(trackID) != nil)
+        if changed { account.objectWillChange.send() }
     }
 
     // MARK: - Playlist edits

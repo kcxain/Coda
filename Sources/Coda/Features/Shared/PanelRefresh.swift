@@ -68,17 +68,42 @@ private enum SkeletonLayoutUITestGate {
 }
 #endif
 
-/// Exposes only `DownloadManager.network` so every page using `panelRefresh`
-/// does not re-evaluate when download jobs or collections change.
+/// Exposes only the refresh-relevant slices (`DownloadManager.network`,
+/// `AccountStore.offlineScope`, and on macOS `MainWindowVisibility.isVisible`)
+/// so every page using `panelRefresh` does not re-evaluate when unrelated
+/// download jobs or account/library fields change.
 @MainActor
-private final class DownloadNetworkObserver: ObservableObject {
-    static let shared = DownloadNetworkObserver()
+private final class PanelRefreshObserver: ObservableObject {
+    static let shared = PanelRefreshObserver()
     @Published private(set) var network: DownloadNetworkState
+    @Published private(set) var offlineScope: String?
+    #if os(macOS)
+    @Published private(set) var isVisible: Bool
+    #endif
+    private var cancellables: Set<AnyCancellable> = []
 
     private init() {
         let downloads = DownloadManager.shared
+        let account = AccountStore.shared
+        #if os(macOS)
+        let visibility = MainWindowVisibility.shared
+        isVisible = visibility.isVisible
+        #endif
         network = downloads.network
+        offlineScope = account.offlineScope
+
         downloads.$network.removeDuplicates().assign(to: &$network)
+        account.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let scope = AccountStore.shared.offlineScope
+                if scope != self.offlineScope { self.offlineScope = scope }
+            }
+            .store(in: &cancellables)
+        #if os(macOS)
+        visibility.$isVisible.removeDuplicates().assign(to: &$isVisible)
+        #endif
     }
 }
 
@@ -86,8 +111,7 @@ private final class DownloadNetworkObserver: ObservableObject {
 /// own expiry; foreground/network transitions merely ask it to check freshness.
 private struct PanelRefreshModifier: ViewModifier {
     @Environment(\.scenePhase) private var phase
-    @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var networkObserver = DownloadNetworkObserver.shared
+    @ObservedObject private var observer = PanelRefreshObserver.shared
     @State private var revision = 0
     @State private var inflight = Inflight()
     let key: String
@@ -108,8 +132,16 @@ private struct PanelRefreshModifier: ViewModifier {
     }
     let action: (Bool) async -> Void
 
+    private var isActive: Bool {
+        #if os(macOS)
+        phase == .active && observer.isVisible
+        #else
+        phase == .active
+        #endif
+    }
+
     private var context: String {
-        "\(key):\(account.offlineScope ?? "pending"):\(phase):\(networkObserver.network.connected):\(revision)"
+        "\(key):\(observer.offlineScope ?? "pending"):\(isActive):\(observer.network.connected):\(revision)"
     }
 
     func body(content: Content) -> some View {
@@ -117,14 +149,14 @@ private struct PanelRefreshModifier: ViewModifier {
             .refreshable { await action(true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
             .task(id: context) {
-                guard phase == .active else { return }
+                guard isActive else { return }
                 repeat {
                     #if DEBUG
                     guard await SkeletonLayoutUITestGate.waitIfRequested(key: key) else { return }
                     #endif
                     await run()
                     guard !Task.isCancelled else { return }
-                    guard !networkObserver.network.isKnown || networkObserver.network.connected else { return }
+                    guard !observer.network.isKnown || observer.network.connected else { return }
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) }
                     catch { return }
                 } while !Task.isCancelled

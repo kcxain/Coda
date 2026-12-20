@@ -44,6 +44,7 @@ extension View {
 
 #if os(macOS)
 import AppKit
+import Combine
 
 private struct IsScrollIsolatedKey: EnvironmentKey {
     static let defaultValue = false
@@ -185,7 +186,12 @@ private final class PageSectionView: NSHostingView<AnyView> {
 
     override func layout() {
         // Placed inside the viewport without a scroll: the page just appeared.
-        if !isBuilt { loader?.buildIfVisible(self) }
+        if !isBuilt {
+            loader?.buildIfVisible(self)
+        } else if isHidden, let loader, loader.isVisible(self) {
+            // Recover sections that moved back into view via resize/content change without a scroll event.
+            setOffscreen(false)
+        }
         // AppKit asks every hosting view that moved in the window to lay out
         // again. Off screen that can wait until the page rests.
         if isBuilt, let loader, loader.isMoving, laidOutSize == bounds.size, !loader.isVisible(self) {
@@ -281,8 +287,8 @@ private final class PageSectionLoader: NSObject {
     private static var key: UInt8 = 0
     /// In viewport heights beyond each edge of the viewport.
     private static let showDistance: CGFloat = 0.1
-    private static let buildDistance: CGFloat = 3
-    private static let keepDistance: CGFloat = 5
+    private static let buildDistance: CGFloat = 1.5
+    private static let keepDistance: CGFloat = 2.5
 
     private weak var scrollView: NSScrollView?
     private let sections = NSHashTable<PageSectionView>.weakObjects()
@@ -298,6 +304,9 @@ private final class PageSectionLoader: NSObject {
         return loader
     }
 
+    private var visibilityObserver: AnyCancellable?
+    private var hiddenUnloadTask: Task<Void, Never>?
+
     private init(scrollView: NSScrollView) {
         self.scrollView = scrollView
         super.init()
@@ -305,6 +314,41 @@ private final class PageSectionLoader: NSObject {
         NotificationCenter.default.addObserver(self, selector: #selector(pageMoved),
                                                name: NSView.boundsDidChangeNotification,
                                                object: scrollView.contentView)
+        visibilityObserver = MainWindowVisibility.shared.$isOnScreen
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleVisibilityChange() }
+            }
+    }
+
+    deinit {
+        hiddenUnloadTask?.cancel()
+        visibilityObserver?.cancel()
+    }
+
+    private func handleVisibilityChange() {
+        hiddenUnloadTask?.cancel()
+        if MainWindowVisibility.shared.isOnScreen {
+            // Ensure visible sections are unhidden immediately when window returns.
+            for section in sections.allObjects {
+                guard let distance = distance(to: section) else { continue }
+                if distance <= Self.showDistance {
+                    if !section.isBuilt { section.build() }
+                    section.setOffscreen(false)
+                }
+            }
+            return
+        }
+        // After 10s hidden, unload built sections to reclaim CA/IOSurface/AttributeGraph/CGImage memory.
+        hiddenUnloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled, let self, !MainWindowVisibility.shared.isOnScreen else { return }
+            for section in self.sections.allObjects where section.isBuilt {
+                section.unload()
+            }
+        }
     }
 
     func add(_ section: PageSectionView) {
@@ -355,8 +399,9 @@ private final class PageSectionLoader: NSObject {
         for section in sections.allObjects {
             guard let distance = distance(to: section) else { continue }
             if section.isBuilt {
+                section.setOffscreen(distance > Self.showDistance)
                 if distance > Self.keepDistance { section.unload() }
-            } else if distance <= Self.buildDistance, distance < next?.distance ?? .infinity {
+            } else if MainWindowVisibility.shared.isOnScreen, distance <= Self.buildDistance, distance < next?.distance ?? .infinity {
                 next = (section, distance)
             }
         }

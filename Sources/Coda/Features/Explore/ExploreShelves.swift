@@ -85,11 +85,8 @@ private struct ExploreCategoryShelf: View {
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
-                    NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                        PlaylistCoverCard(playlist: item.playlist, size: cardWidth,
-                                          cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
-                            Task { await ExplorePlayback.play(item.playlist) }
-                        }
+                    ExplorePlaylistCard(playlist: item.playlist, provider: item.provider, cardWidth: cardWidth) {
+                        openDestination(.playlist(item.playlist.id))
                     }
                     .buttonStyle(.interactiveCard)
                 }
@@ -110,6 +107,7 @@ struct ExploreCategoryView: View {
     let title: String
     private var phoneLayout = PhonePageLayout()
     @EnvironmentObject private var account: AccountStore
+    @Environment(\.openDestination) private var openDestination
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared
     @ObservedObject private var model: ExploreCategoryModel
@@ -125,10 +123,8 @@ struct ExploreCategoryView: View {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 CardGrid {
                     ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
-                        NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                            PlaylistCoverCard(playlist: item.playlist, badge: item.provider) {
-                                Task { await ExplorePlayback.play(item.playlist) }
-                            }
+                        ExplorePlaylistCard(playlist: item.playlist, provider: item.provider, cardWidth: nil) {
+                            openDestination(.playlist(item.playlist.id))
                         }
                         .buttonStyle(.cardPress)
                         .staggeredAppearance(index: index % 10, id: "explore-category-\(item.id)")
@@ -157,6 +153,45 @@ struct ExploreCategoryView: View {
         .navigationTitle(LocalizedStringKey(title))
         .task { await catalog.load() }
         .task(id: ExploreCategoryModel.refreshKey(of: category)) { await model.refresh(category) }
+    }
+}
+
+private struct ExplorePlaylistCard: View {
+    let playlist: PlaylistSummary
+    let provider: MusicProvider
+    let cardWidth: CGFloat?
+    let onOpen: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onOpen) {
+            PlaylistCoverCard(playlist: playlist,
+                              size: cardWidth ?? Theme.Layout.cardSize,
+                              cornerRadius: HomeLayout.coverCornerRadius,
+                              badge: provider)
+        }
+        // Keep the hover play button outside the card's outer Button so macOS clicks never collide.
+        .overlay(alignment: .topLeading) {
+            #if os(macOS)
+            if isHovering {
+                Color.clear
+                    .frame(width: cardWidth, height: cardWidth)
+                    .aspectRatio(1, contentMode: .fit)
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottomLeading) {
+                        PlayOverlayButton(visible: true) {
+                            Task { await ExplorePlayback.play(playlist) }
+                        }
+                        .padding(Theme.Spacing.small)
+                        .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    }
+            }
+            #endif
+        }
+        .animation(AppAnimation.spring, value: isHovering)
+        #if os(macOS)
+        .scrollAwareHover { isHovering = $0 }
+        #endif
     }
 }
 

@@ -1050,7 +1050,7 @@ struct MainWindowConfigurator: NSViewRepresentable {
             titlebarMouseMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.leftMouseDown, .leftMouseUp]
             ) { [weak self] event in
-                guard let window = self?.window, event.window === window,
+                guard let self, let window = self.window, event.window === window,
                       event.clickCount == 2, !window.styleMask.contains(.fullScreen),
                       let frameView = window.contentView?.superview else { return event }
                 let titlebarHeight = window.frame.height - window.contentLayoutRect.height
@@ -1061,6 +1061,11 @@ struct MainWindowConfigurator: NSViewRepresentable {
                     width: frameView.bounds.width, height: titlebarHeight
                 )
                 guard titlebar.contains(point) else { return event }
+                // Wide floating chrome (account pill / back on the left; Cover Flow / Settings on the right)
+                // uses SwiftUI plain buttons, which are not NSControl subclasses. Never hijack double-clicks there.
+                if !self.showsNavigationBar {
+                    if point.x < 260 || point.x > frameView.bounds.width - 140 { return event }
+                }
                 var hit = frameView.hitTest(point)
                 while let view = hit {
                     if view is NSControl { return event }

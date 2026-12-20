@@ -93,13 +93,13 @@ private struct FeaturedCoverArtwork: View {
             fallbackColor
             if let image {
                 // The mirrored cover continues the artwork's own colors below its edge.
+                // Flattened once by FeaturedCardSurface; avoid nested drawingGroup textures.
                 Image(platformImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: side / 2, height: side / 2)
                     .clipped()
                     .blur(radius: 10, opaque: true)
-                    .drawingGroup()
                     .scaleEffect(x: 2.3, y: -2.3)
                     .frame(width: side, height: side)
                     // Starts under the still opaque part of the cover, so its edge never shows.

@@ -118,16 +118,20 @@ if [ -d "$ICON_SOURCE" ]; then
       cp -R "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" "$SHARED_ASSETS/"
     fi
   done
-  xcrun actool "$ICON_SOURCE" "$SHARED_ASSETS" \
-    --compile "$APP_BUNDLE/Contents/Resources" \
-    --notices --warnings --errors \
-    --output-partial-info-plist "$BUILD_DIR/icon-partial.plist" \
-    --app-icon AppIcon \
-    --enable-on-demand-resources NO \
-    --development-region zh-Hans \
-    --target-device mac \
-    --minimum-deployment-target 15.0 \
-    --platform macosx >/dev/null
+  if xcrun -f actool >/dev/null 2>&1; then
+    xcrun actool "$ICON_SOURCE" "$SHARED_ASSETS" \
+      --compile "$APP_BUNDLE/Contents/Resources" \
+      --notices --warnings --errors \
+      --output-partial-info-plist "$BUILD_DIR/icon-partial.plist" \
+      --app-icon AppIcon \
+      --enable-on-demand-resources NO \
+      --development-region zh-Hans \
+      --target-device mac \
+      --minimum-deployment-target 15.0 \
+      --platform macosx >/dev/null
+  elif [ -f "${CODA_FALLBACK_ASSETS_CAR:-/Applications/Coda.app/Contents/Resources/Assets.car}" ]; then
+    cp "${CODA_FALLBACK_ASSETS_CAR:-/Applications/Coda.app/Contents/Resources/Assets.car}" "$APP_BUNDLE/Contents/Resources/Assets.car"
+  fi
   if [ ! -f "$APP_BUNDLE/Contents/Resources/Assets.car" ]; then
     echo "ERROR: actool did not produce Assets.car" >&2
     exit 1

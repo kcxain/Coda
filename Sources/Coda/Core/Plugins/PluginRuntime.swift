@@ -1,3 +1,6 @@
+#if os(macOS)
+import Combine
+#endif
 import Foundation
 import JavaScriptCore
 import os.log
@@ -141,6 +144,12 @@ final class PluginRuntime: @unchecked Sendable {
     private var files: [String: URL] = [:]
     private var pages: [String: any PluginPage] = [:]
     private var isClosed = false
+    private var gcWorkItem: DispatchWorkItem?
+    private var pendingGCBytes = 0
+    #if os(macOS)
+    private var visibilityCancellable: AnyCancellable?
+    private var pressureSource: DispatchSourceMemoryPressure?
+    #endif
 
     /// `protocolClasses` replaces the network in tests (recorded responses).
     init(manifest: PluginManifest, directory: URL, dataDirectory: URL, legacyKeys: Set<String>,
@@ -162,7 +171,14 @@ final class PluginRuntime: @unchecked Sendable {
         session = URLSession(configuration: configuration)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        gcWorkItem?.cancel()
+        #if os(macOS)
+        pressureSource?.cancel()
+        visibilityCancellable?.cancel()
+        #endif
+        session.invalidateAndCancel()
+    }
 
     var sourceRegistrations: [String: PluginSourceRegistration] { registrationsLock.withLock { $0 } }
 
@@ -196,6 +212,9 @@ final class PluginRuntime: @unchecked Sendable {
                 self?.record("error", "exception: \(exception?.toString() ?? "")")
             }
             self.context = context
+            #if os(macOS)
+            installMacGCHooks()
+            #endif
             installNative(in: context)
             context.evaluateScript(PluginHostPreload.script, withSourceURL: URL(string: "coda://host/preload.js"))
             if let error = takeException(context) { throw PluginError.host("script", "preload: \(error)") }
@@ -216,6 +235,14 @@ final class PluginRuntime: @unchecked Sendable {
             guard !isClosed else { return }
             if let context { context.objectForKeyedSubscript("__coda_deactivate__")?.call(withArguments: []) }
             isClosed = true
+            gcWorkItem?.cancel()
+            gcWorkItem = nil
+            #if os(macOS)
+            pressureSource?.cancel()
+            pressureSource = nil
+            visibilityCancellable?.cancel()
+            visibilityCancellable = nil
+            #endif
             let pending = calls
             calls.removeAll()
             for (_, finish) in pending { finish(.failure(.notRunning)) }
@@ -255,6 +282,8 @@ final class PluginRuntime: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
                 queue.async { [self] in
+                    gcWorkItem?.cancel()
+                    gcWorkItem = nil
                     let id = nextCall
                     nextCall += 1
                     box.id = id
@@ -276,8 +305,58 @@ final class PluginRuntime: @unchecked Sendable {
     private final class CallBox: @unchecked Sendable { var id: Int? }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
-        calls.removeValue(forKey: id)?(result)
+        if let callback = calls.removeValue(forKey: id) {
+            callback(result)
+            scheduleIdleGC()
+        }
     }
+
+    private func scheduleIdleGC(payloadBytes: Int = 0) {
+        guard !isClosed, context != nil else { return }
+        pendingGCBytes += payloadBytes
+        gcWorkItem?.cancel()
+        let delay: TimeInterval = pendingGCBytes >= 256 * 1024 ? 2 : 5
+        let item = DispatchWorkItem { [weak self] in
+            self?.collectGarbageNow(force: false)
+        }
+        gcWorkItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func collectGarbageNow(force: Bool) {
+        guard !isClosed, let context, force || calls.isEmpty else { return }
+        gcWorkItem?.cancel()
+        gcWorkItem = nil
+        pendingGCBytes = 0
+        JSGarbageCollect(context.jsGlobalContextRef)
+    }
+
+    #if os(macOS)
+    private func installMacGCHooks() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        source.setEventHandler { [weak self] in self?.collectGarbageNow(force: true) }
+        source.resume()
+        pressureSource = source
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cancellable = MainWindowVisibility.shared.$isOnScreen
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] onScreen in
+                    guard !onScreen, let self else { return }
+                    self.queue.async { [weak self] in self?.collectGarbageNow(force: false) }
+                }
+            self.queue.async { [weak self] in
+                guard let self, !self.isClosed else {
+                    cancellable.cancel()
+                    return
+                }
+                self.visibilityCancellable = cancellable
+            }
+        }
+    }
+    #endif
 
     private func takeException(_ context: JSContext) -> String? {
         guard let exception = context.exception else { return nil }
@@ -331,6 +410,7 @@ final class PluginRuntime: @unchecked Sendable {
             if ok {
                 let text = value.toString() ?? "null"
                 guard let callback = self.calls.removeValue(forKey: id) else { return }
+                self.scheduleIdleGC(payloadBytes: text.utf8.count)
                 DispatchQueue.global(qos: .userInitiated).async {
                     let decoded = (try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))) ?? .null
                     callback(.success(decoded))

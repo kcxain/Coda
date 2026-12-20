@@ -32,12 +32,22 @@ struct FMView: View {
     private var backdrop: some View {
         ZStack {
             Platform.windowBackgroundColor
-            if let cover = track?.album.picUrl?.resizedImageURL(384) {
-                CachedAsyncImage(url: cover)
-                    .scaledToFill()
-                    .blur(radius: 80)
-                    .opacity(colorScheme == .dark ? 0.45 : 0.3)
-                    .saturation(1.4)
+            if let cover = track?.album.picUrl?.resizedImageURL(128) {
+                // Blur into a tiny 128pt offscreen texture then upscale on GPU
+                // instead of running a full-bleed radius-80 blur at Retina resolution.
+                GeometryReader { geo in
+                    let side: CGFloat = 128
+                    let scale = max(1, max(geo.size.width, geo.size.height) / side * 1.15)
+                    CachedAsyncImage(url: cover)
+                        .frame(width: side, height: side)
+                        .blur(radius: 16, opaque: true)
+                        .saturation(1.4)
+                        .drawingGroup()
+                        .scaleEffect(scale)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .opacity(colorScheme == .dark ? 0.45 : 0.3)
+                }
+                .clipped()
             }
             LinearGradient(
                 colors: [.clear, Platform.windowBackgroundColor.opacity(0.6)],

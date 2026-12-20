@@ -135,17 +135,12 @@ private struct AggregateFeatureCard: View, Equatable {
         Button(action: open) {
             FeaturedCard(provider: feature.provider, coverURL: feature.coverURL, headline: feature.headline,
                          caption: feature.caption, detail: feature.detail, hidesMark: isHovering)
-                #if os(macOS)
-                // Inside the label, so the button scales with its card.
-                .overlay(alignment: .topTrailing) { playButton }
-                #endif
         }
         // FeaturedCard already carries its own shared cached shadow.
         .buttonStyle(InteractiveCardStyle(showShadow: false))
-        #if os(iOS)
-        // On iOS a button inside another's label may lose its taps.
+        // Keep the play button outside the outer Button's label on all platforms so
+        // clicking it is never swallowed by the card's own Button action.
         .overlay(alignment: .topTrailing) { playButton }
-        #endif
         .scrollAwareHover(perform: hover)
         .onDisappear {
             hoverExit?.cancel()
@@ -336,7 +331,7 @@ private struct AggregateSectionView: View, Equatable {
                 openDestination(.aggregate(.discovery(provider, slot)))
             }
             HomeCoverShelf(items: playlists, cardWidth: HomeLayout.coverSize) { playlist in
-                NavigationLink(value: Destination.playlist(playlist.id)) {
+                Button { openDestination(.playlist(playlist.id)) } label: {
                     PlaylistCoverCard(playlist: playlist,
                                       subtitle: slot == .radios ? playlist.copywriter ?? playlist.creator?.nickname : nil,
                                       size: HomeLayout.coverSize, cornerRadius: HomeLayout.coverCornerRadius)
@@ -352,7 +347,7 @@ private struct AggregateSectionView: View, Equatable {
                 openDestination(.aggregate(.albums(provider)))
             }
             HomeCoverShelf(items: albums, cardWidth: HomeLayout.coverSize) { album in
-                NavigationLink(value: Destination.album(album.id)) {
+                Button { openDestination(.album(album.id)) } label: {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
                                   cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
@@ -370,7 +365,7 @@ private struct AggregateSectionView: View, Equatable {
             ProfileDetailCoverShelf(itemCount: artists.count, resetKey: artists.first?.id,
                                     artistCards: true) { visibleCount in
                 ForEach(artists.prefix(visibleCount)) { artist in
-                    NavigationLink(value: Destination.artist(artist.id)) {
+                    Button { openDestination(.artist(artist.id)) } label: {
                         ProfileDetailArtistCardBody(artist: artist)
                     }
                     .buttonStyle(.interactiveCard)
@@ -419,13 +414,9 @@ struct AggregateSectionHeader: View {
     var action: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.small) {
-            PlatformMark(provider: provider, size: 24)
-            SectionHeader(title: LocalizedStringKey(title), action: action)
-        }
-        .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .aboveHorizontalScroller()
+        SectionHeader(title: LocalizedStringKey(title), provider: provider, action: action)
+            .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
+            .padding(.horizontal, Theme.Layout.contentInset)
     }
 }
 

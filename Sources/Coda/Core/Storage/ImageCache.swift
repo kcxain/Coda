@@ -1,12 +1,70 @@
+#if os(macOS)
+import Combine
+#endif
 import CryptoKit
 import Foundation
 import ImageIO
 import os
 import SwiftUI
 
+#if os(macOS)
+/// Runs an eviction callback on system memory pressure or after the main window
+/// stays hidden (`!isOnScreen`) for `hiddenDelay`.
+@MainActor
+final class IdleMemoryEviction {
+    private static var retained: [IdleMemoryEviction] = []
+    private var visibilityCancellable: AnyCancellable?
+    private var hideTask: Task<Void, Never>?
+    private let pressureSource: DispatchSourceMemoryPressure
+
+    static func install(hiddenDelay: Duration, onEvict: @escaping @Sendable () -> Void) {
+        retained.append(IdleMemoryEviction(hiddenDelay: hiddenDelay, onEvict: onEvict))
+    }
+
+    private init(hiddenDelay: Duration, onEvict: @escaping @Sendable () -> Void) {
+        pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressureSource.setEventHandler(handler: onEvict)
+        pressureSource.resume()
+
+        visibilityCancellable = MainWindowVisibility.shared.$isOnScreen
+            .removeDuplicates()
+            .sink { [weak self] onScreen in
+                guard let self else { return }
+                self.hideTask?.cancel()
+                self.hideTask = nil
+                guard !onScreen else { return }
+                self.hideTask = Task {
+                    do { try await Task.sleep(for: hiddenDelay) }
+                    catch { return }
+                    guard !MainWindowVisibility.shared.isOnScreen else { return }
+                    onEvict()
+                }
+            }
+    }
+}
+#endif
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
-    static let shared = ImageCache()
+    /// Dedicated session without `URLCache` so covers aren't double-cached
+    /// alongside `ImageCache`'s own 256 MB disk cache.
+    private static let defaultSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    static let shared: ImageCache = {
+        let cache = ImageCache()
+        #if os(macOS)
+        Task { @MainActor in
+            IdleMemoryEviction.install(hiddenDelay: .seconds(20)) {
+                cache.evictMemoryCache()
+            }
+        }
+        #endif
+        return cache
+    }()
     typealias CachedImageHandler = @MainActor @Sendable (PlatformImage) -> Void
 
     private final class Entry {
@@ -33,7 +91,7 @@ actor ImageCache {
     }
     private var inflight: [String: Request] = [:]
 
-    init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
+    init(directory: URL = CodaPaths.imageCache, session: URLSession = ImageCache.defaultSession,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
@@ -44,15 +102,17 @@ actor ImageCache {
         self.maximumDiskBytes = max(0, maximumDiskBytes)
         self.now = now
         #if os(macOS)
-        // Keep covers across an aggregated multi-platform recommendation page
-        // and large playlists resident so scrolling back and forth never thrashes disk/decode.
-        memory.countLimit = 2_000
-        memory.totalCostLimit = 192 * 1024 * 1024
+        memory.countLimit = 450
+        memory.totalCostLimit = 72 * 1024 * 1024
         #else
         memory.countLimit = 300
         memory.totalCostLimit = 64 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    nonisolated func evictMemoryCache() {
+        memory.removeAllObjects()
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
@@ -262,6 +322,7 @@ actor ImageCache {
 
     private static func thumbnailLimit(for url: URL) -> Int? {
         if let limit = url.localImagePixelLimit { return limit }
+        if let limit = url.qqImagePixelLimit { return limit }
         guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "param" })?.value else { return nil }
         let dimensions = value.split(separator: "y", omittingEmptySubsequences: false)

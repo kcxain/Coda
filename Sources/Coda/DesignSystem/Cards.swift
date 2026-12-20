@@ -14,46 +14,54 @@ struct CoverCard: View {
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                ZStack(alignment: .bottomLeading) {
-                    CachedAsyncImage(url: coverURL)
-                        .frame(width: size, height: size)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                        )
-                    if playCount > 0 {
-                        PlayCountBadge(count: playCount)
-                            .padding(Theme.Spacing.small)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        ZStack(alignment: .topLeading) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                    ZStack(alignment: .bottomLeading) {
+                        CachedAsyncImage(url: coverURL)
+                            .frame(width: size, height: size)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                            )
+                        if playCount > 0 {
+                            PlayCountBadge(count: playCount)
+                                .padding(Theme.Spacing.small)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        }
                     }
-                    if let onPlay {
+                    .frame(width: size, height: size)
+
+                    VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                        Text(title)
+                            .font(Theme.Typography.cardTitle)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .foregroundStyle(.primary)
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(Theme.Typography.secondary)
+                                .lineLimit(1)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: size, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.interactiveCard)
+
+            if let onPlay {
+                Color.clear
+                    .frame(width: size, height: size)
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottomLeading) {
                         PlayOverlayButton(visible: isHovering, action: onPlay)
                             .padding(Theme.Spacing.small)
                     }
-                }
-                .frame(width: size, height: size)
-
-                VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                    Text(title)
-                        .font(Theme.Typography.cardTitle)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .foregroundStyle(.primary)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(Theme.Typography.secondary)
-                            .lineLimit(1)
-                            .foregroundStyle(.secondary)
-                    }
-                }
             }
-            .frame(width: size, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.interactiveCard)
         .scrollAwareHover { isHovering = $0 }
     }
 }

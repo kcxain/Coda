@@ -171,14 +171,16 @@ final class PlayerService: ObservableObject {
             if oldValue != isPlaying {
                 PlaybackDiagnostics.note("isPlaying \(isPlaying) engine=\(engine.state) at=\(Int(progress)) "
                     + "app=\(Self.appStateName)")
-                // An idle clock ticks slowly; playing must not wait for its next tick.
-                if isPlaying { startClockSampling() }
+                syncClockSampling()
             }
             updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting()
         }
     }
     @Published private(set) var isBuffering = false {
-        didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
+        didSet {
+            if oldValue != isBuffering { syncClockSampling() }
+            updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting()
+        }
     }
     @Published private(set) var duration: TimeInterval = 0
     /// The file or address playing, for its bitrate (`PlaybackBitrate`).
@@ -274,7 +276,7 @@ final class PlayerService: ObservableObject {
         didSet {
             if activePanel == .lyrics, clockIsActive {
                 updateLyricsCursor(at: livePlaybackTime)
-                startClockSampling()
+                syncClockSampling()
             }
         }
     }
@@ -282,7 +284,7 @@ final class PlayerService: ObservableObject {
         didSet {
             if showNowPlaying, clockIsActive {
                 updateLyricsCursor(at: livePlaybackTime)
-                startClockSampling()
+                syncClockSampling()
             }
         }
     }
@@ -479,7 +481,7 @@ final class PlayerService: ObservableObject {
         }
         #endif
 
-        startClockSampling()
+        syncClockSampling()
 
         lyricsSettingsObservation = SettingsManager.shared.$verbatimLyrics
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
@@ -731,6 +733,7 @@ final class PlayerService: ObservableObject {
         }
         engine.pause()
         isPlaying = false
+        syncClockSampling()
         AudioSpectrum.shared.reset()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
         persistState()
@@ -1161,6 +1164,7 @@ final class PlayerService: ObservableObject {
         engine.clear()
         engine.httpDataSink = nil
         isBuffering = false
+        syncClockSampling()
         completion?()
     }
 
@@ -1177,19 +1181,32 @@ final class PlayerService: ObservableObject {
     /// it; a wait that outlasts every source's timeouts is a stall the player
     /// will not leave by itself (a request frozen by a suspension, a lost
     /// callback), and gets the restart a manual pause and play would give it.
-    /// Samples the engine's clock at 30 Hz while anything moves. Paused or
-    /// stopped, nothing does: it then ticks once a second instead of waking
-    /// the app 30 times a second, in the background too.
-    private func startClockSampling() {
+    /// Samples the engine's clock only while playback or buffering is active.
+    /// When paused or stopped, the task is cancelled so idle playback creates
+    /// zero timer wakeups.
+    private func syncClockSampling() {
+        syncSpectrumSamplingEnabled()
+        guard clockIsActive else {
+            clockSampling?.cancel()
+            clockSampling = nil
+            superviseSoundGap()
+            return
+        }
         clockSampling?.cancel()
         clockSampling = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let interval = self?.clockSampleInterval ?? .seconds(1)
+                guard let self, self.clockIsActive else {
+                    self?.clockSampling = nil
+                    self?.syncSpectrumSamplingEnabled()
+                    self?.superviseSoundGap()
+                    return
+                }
+                let interval = self.clockSampleInterval
                 try? await Task.sleep(for: interval)
                 guard !Task.isCancelled else { return }
-                self?.syncSpectrumSamplingEnabled()
-                self?.superviseSoundGap()
-                self?.samplePlaybackClock()
+                self.syncSpectrumSamplingEnabled()
+                self.superviseSoundGap()
+                self.samplePlaybackClock()
             }
         }
     }
@@ -1199,7 +1216,6 @@ final class PlayerService: ObservableObject {
     }
 
     private var clockSampleInterval: Duration {
-        guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
         if UIApplication.shared.applicationState == .background {
             return .milliseconds(500)
@@ -1220,9 +1236,7 @@ final class PlayerService: ObservableObject {
         #else
         let visible = MainWindowVisibility.shared.isVisible
         #endif
-        if AudioSpectrum.isSamplingEnabled != visible {
-            AudioSpectrum.isSamplingEnabled = visible
-        }
+        AudioSpectrum.shared.setSamplingContext(visible: visible, playing: clockIsActive)
     }
 
     private func superviseSoundGap() {
@@ -2036,6 +2050,7 @@ final class PlayerService: ObservableObject {
                 PlaybackDiagnostics.note("engine \(self.engine.state) at=\(Int(self.livePlaybackTime)) app=\(Self.appStateName)")
             }
             self.isBuffering = self.engine.state == .loading
+            self.syncClockSampling()
             self.updateLyricsCursor(at: self.livePlaybackTime)
             NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: Double(self.engine.rate))
         }
@@ -2379,7 +2394,12 @@ final class PlayerService: ObservableObject {
         }
         autoMixSettingObservation = SettingsManager.shared.$automixEnabled
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
-                if !enabled { self?.cancelAutoMixPreparation() }
+                if !enabled {
+                    self?.cancelAutoMixPreparation()
+                    if let analyzer = self?.autoMixAnalyzer {
+                        Task { await analyzer.releaseRuntimeResources() }
+                    }
+                }
             }
     }
 

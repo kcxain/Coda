@@ -922,9 +922,11 @@ private struct AppleMusicLyricRow: View, Equatable {
             .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
+            #if !os(macOS)
             .blur(radius: blur)
             // Drop blur instantly when a transition starts; ease it back afterwards.
             .animation(reduceMotion || blurGate.suppressed ? nil : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12), value: blur)
+            #endif
             .contentShape(Rectangle())
         }
         .buttonStyle(LyricPressButtonStyle(isSeekTarget: isSeekTarget))

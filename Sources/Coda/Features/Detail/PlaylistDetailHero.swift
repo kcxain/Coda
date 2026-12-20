@@ -469,7 +469,11 @@ struct PlaylistPrimaryActions<More: View>: View {
                     }
                         .font(.title2.weight(.semibold))
                         .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
+                        #if os(macOS)
+                        .compatGlass(in: Circle())
+                        #else
                         .compatGlass(interactive: true, in: Circle())
+                        #endif
                         // The legacy glass background does not participate in hit testing.
                         // Make the entire visible control tappable, including empty icon space.
                         .contentShape(Circle())

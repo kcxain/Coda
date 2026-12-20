@@ -700,6 +700,7 @@ final class SpectrumBarsView: PlatformView {
     private var bars: [CALayer] = []
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
+    private var isConsumingSpectrum = false
     #if os(macOS)
     private var visibilityObserver: AnyCancellable?
     #else
@@ -739,6 +740,7 @@ final class SpectrumBarsView: PlatformView {
 
     deinit {
         timer?.invalidate()
+        if isConsumingSpectrum { AudioSpectrum.shared.endConsuming() }
         #if os(iOS)
         let center = NotificationCenter.default
         for observer in backgroundObservers { center.removeObserver(observer) }
@@ -810,6 +812,10 @@ final class SpectrumBarsView: PlatformView {
     }
 
     private func start() {
+        if !isConsumingSpectrum {
+            isConsumingSpectrum = true
+            AudioSpectrum.shared.beginConsuming()
+        }
         guard timer == nil else { return }
         startedAt = CACurrentMediaTime()
         // Common mode so the bars keep moving while a list is being scrolled.
@@ -821,6 +827,10 @@ final class SpectrumBarsView: PlatformView {
     }
 
     private func stop() {
+        if isConsumingSpectrum {
+            isConsumingSpectrum = false
+            AudioSpectrum.shared.endConsuming()
+        }
         timer?.invalidate()
         timer = nil
         apply(scaleForAll: Self.minHeight / Self.maxHeight)

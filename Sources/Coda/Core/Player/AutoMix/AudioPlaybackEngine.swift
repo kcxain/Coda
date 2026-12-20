@@ -81,7 +81,7 @@ final class AudioPlaybackEngine {
     var rate: Float {
         get { activeDeck.rate }
         set {
-            if newValue == 0 { pause() } else { wantsPlayback = true; activeDeck.rate = newValue }
+            if newValue == 0 { pause() } else { wantsPlayback = true; activeDeck.rate = newValue; syncClock() }
         }
     }
 
@@ -98,21 +98,24 @@ final class AudioPlaybackEngine {
               startTimeout: TimeInterval? = nil) async -> Bool {
         controller.cancel(wantsPlayback: false)
         wantsPlayback = autoplay
-        startClock()
-        return await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
-                                     bufferDuration: bufferDuration, startTimeout: startTimeout)
+        syncClock()
+        let loaded = await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
+                                           bufferDuration: bufferDuration, startTimeout: startTimeout)
+        if !loaded || !wantsPlayback { stopClock() }
+        return loaded
     }
 
     func play() {
         wantsPlayback = true
         activeDeck.play()
         controller.resumeIncomingIfNeeded()
-        startClock()
+        syncClock()
     }
 
     func pause() {
         wantsPlayback = false
         controller.pauseAll()
+        stopClock()
     }
 
     func seek(to seconds: TimeInterval) {
@@ -124,8 +127,7 @@ final class AudioPlaybackEngine {
     func clear() {
         wantsPlayback = false
         controller.reset()
-        clockTask?.cancel()
-        clockTask = nil
+        stopClock()
     }
 
     // MARK: AutoMix
@@ -143,6 +145,15 @@ final class AudioPlaybackEngine {
     func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
 
     // MARK: Wiring
+
+    private func syncClock() {
+        if wantsPlayback { startClock() } else { stopClock() }
+    }
+
+    private func stopClock() {
+        clockTask?.cancel()
+        clockTask = nil
+    }
 
     /// Polls the hand-over start the way MeloX's engine clock does: the
     /// transition begins on the first tick past the plan's start time.
@@ -175,12 +186,14 @@ final class AudioPlaybackEngine {
                 if self.controller.finishIfOutgoingEnded(at: index, wantsPlayback: self.wantsPlayback) { return }
                 guard self.isActive(deck) else { return }
                 self.wantsPlayback = false
+                self.stopClock()
                 self.onEnded?()
             }
             deck.onFailure = { [weak self, weak deck] error in
                 guard let self, let deck else { return }
                 if self.isActive(deck) {
                     self.wantsPlayback = false
+                    self.stopClock()
                     self.controller.pauseAll()
                     self.onFailure?(error)
                 } else {

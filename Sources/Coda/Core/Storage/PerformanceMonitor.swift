@@ -1,11 +1,12 @@
+#if os(macOS)
+import AppKit
+import Combine
+#else
+import UIKit
+#endif
 import Darwin
 import Foundation
 import QuartzCore
-#if os(iOS)
-import UIKit
-#else
-import AppKit
-#endif
 
 /// 性能记录：把发热、耗电与卡顿的线索写进运行日志（分类“性能”）。
 ///
@@ -36,6 +37,10 @@ public final class PerformanceMonitor {
     private var foreground = true
     private var thermal = ProcessInfo.processInfo.thermalState
     private var observers: [NSObjectProtocol] = []
+    #if os(macOS)
+    private var isAppHidden = false
+    private var visibilityObserver: AnyCancellable?
+    #endif
 
     private init() {}
 
@@ -47,6 +52,9 @@ public final class PerformanceMonitor {
         #if os(iOS)
         UIDevice.current.isBatteryMonitoringEnabled = true
         foreground = UIApplication.shared.applicationState != .background
+        #else
+        isAppHidden = NSApplication.shared.isHidden
+        foreground = !isAppHidden && MainWindowVisibility.shared.isOnScreen
         #endif
         MainRunLoopWatch.shared.foreground = foreground
         MainRunLoopWatch.shared.install()
@@ -61,11 +69,23 @@ public final class PerformanceMonitor {
         RunLog.write(thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? .warning : .info,
                      .performance, line)
 
-        let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { _ in
+        scheduleTimer()
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        #if os(macOS)
+        let interval: TimeInterval = foreground ? Self.sampleInterval : 120
+        let tolerance: TimeInterval = foreground ? 5 : 20
+        #else
+        let interval = Self.sampleInterval
+        let tolerance: TimeInterval = 5
+        #endif
+        let timer = Timer(timeInterval: interval, repeats: true) { _ in
             MainActor.assumeIsolated { PerformanceMonitor.shared.tick() }
         }
         // 允许系统把采样与其他唤醒合并，记录器自己不增加额外唤醒。
-        timer.tolerance = 5
+        timer.tolerance = tolerance
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -97,12 +117,27 @@ public final class PerformanceMonitor {
         #else
         observers.append(center.addObserver(forName: NSApplication.didHideNotification,
                                             object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { PerformanceMonitor.shared.setForeground(false) }
+            MainActor.assumeIsolated {
+                let monitor = PerformanceMonitor.shared
+                monitor.isAppHidden = true
+                monitor.setForeground(false)
+            }
         })
         observers.append(center.addObserver(forName: NSApplication.didUnhideNotification,
                                             object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { PerformanceMonitor.shared.setForeground(true) }
+            MainActor.assumeIsolated {
+                let monitor = PerformanceMonitor.shared
+                monitor.isAppHidden = false
+                monitor.setForeground(MainWindowVisibility.shared.isOnScreen)
+            }
         })
+        visibilityObserver = MainWindowVisibility.shared.$isOnScreen
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] onScreen in
+                guard let self else { return }
+                self.setForeground(!self.isAppHidden && onScreen)
+            }
         #endif
     }
 
@@ -113,6 +148,9 @@ public final class PerformanceMonitor {
         flush(reason: value ? "回到前台" : "进入后台")
         foreground = value
         MainRunLoopWatch.shared.foreground = value
+        #if os(macOS)
+        scheduleTimer()
+        #endif
     }
 
     private func thermalChanged() {

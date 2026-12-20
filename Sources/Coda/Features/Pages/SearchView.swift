@@ -804,9 +804,8 @@ private struct SearchResultsView: View {
 
     private func artistCards(_ items: some Collection<ArtistSummary>) -> some View {
         ForEach(Array(items)) { artist in
-            // Use the shared route so pushed pages receive iPad clearance,
-            // the back row, and navigation-path lifecycle handling.
-            NavigationLink(value: Destination.artist(artist.id)) {
+            // Use openDestination so cards inside PageSectionHost (macOS) always route reliably.
+            Button { openDestination(.artist(artist.id)) } label: {
                 VStack(spacing: Theme.Spacing.small) {
                     CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
                         .frame(width: SearchLayout.artistSize, height: SearchLayout.artistSize)
@@ -817,6 +816,7 @@ private struct SearchResultsView: View {
                         .lineLimit(1)
                 }
                 .frame(width: SearchLayout.artistSize)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.cardPress)
             .contextMenu { versionMenu(aggregate.versions.artists[artist.id]) { .artist($0.id) } }
@@ -825,7 +825,7 @@ private struct SearchResultsView: View {
 
     private func albumCards(_ items: some Collection<AlbumSummary>) -> some View {
         ForEach(Array(items)) { album in
-            NavigationLink(value: Destination.album(album.id)) {
+            Button { openDestination(.album(album.id)) } label: {
                 CoverCardBody(
                     coverURL: album.picUrl?.resizedImageURL(384),
                     title: album.name,
@@ -839,7 +839,7 @@ private struct SearchResultsView: View {
 
     private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
         ForEach(Array(items)) { playlist in
-            NavigationLink(value: Destination.playlist(playlist.id)) {
+            Button { openDestination(.playlist(playlist.id)) } label: {
                 PlaylistCoverCard(playlist: playlist, badge: merged == nil ? nil : PlatformCatalogStore.shared.provider(ofID: playlist.id))
             }
             .buttonStyle(.cardPress)

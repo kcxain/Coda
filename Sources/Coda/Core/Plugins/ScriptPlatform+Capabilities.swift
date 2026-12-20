@@ -41,7 +41,50 @@ extension ScriptPlatform: PlatformSongCatalog {
         return (artists, album)
     }
 
+    /// Single-pass registration and credit resolution so each artist and album
+    /// ID is hashed once instead of twice per song.
+    func registerReferencesAndCredits(
+        of song: ProviderSong,
+        names: (artists: [ArtistRef], album: AlbumRef)
+    ) -> (artists: [ArtistRef], album: AlbumRef, catalogChanged: Bool) {
+        var (artists, album) = names
+        var catalogChanged = false
+        let data = PluginModels.data(of: song)
+        let rawArtists = data[PluginModels.artistsKey]?.array ?? []
+        if !rawArtists.isEmpty {
+            var credited: [ArtistRef] = []
+            credited.reserveCapacity(rawArtists.count)
+            for artist in rawArtists {
+                let rawID = artist["id"]?.string
+                let key = rawID.map { PlatformCatalogStore.identifier(provider: provider, kind: "artist", value: $0) }
+                if let rawID, !rawID.isEmpty, let key, store.catalog.artists[key] == nil {
+                    store.catalog.artists[key] = ProviderArtist(id: rawID, name: artist["name"]?.string ?? "", coverURL: nil, source: provider)
+                    catalogChanged = true
+                }
+                if let name = artist["name"]?.string {
+                    credited.append(ArtistRef(id: key ?? 0, name: name))
+                }
+            }
+            if !credited.isEmpty { artists = credited }
+        }
+        if let albumEntry = data[PluginModels.albumKey], let rawID = albumEntry["id"]?.string {
+            let key = PlatformCatalogStore.identifier(provider: provider, kind: "album", value: rawID)
+            if !rawID.isEmpty, store.catalog.albums[key] == nil {
+                store.catalog.albums[key] = ProviderAlbum(id: rawID, name: albumEntry["name"]?.string ?? song.album,
+                                                          artistName: song.artists, coverURL: song.coverURL,
+                                                          source: provider, trackCount: nil)
+                catalogChanged = true
+            }
+            album = AlbumRef(id: key, name: song.album, picUrl: album.picUrl)
+        }
+        return (artists, album, catalogChanged)
+    }
+
     func tracks(_ value: JSONValue?) throws -> [Track] { try store.tracks(PluginModels.songs(value, provider: provider)) }
+
+    private func asyncTracks(_ value: JSONValue?) async throws -> [Track] {
+        try store.tracks(await PluginModels.songsOffMain(value, provider: provider))
+    }
 
     func summaries(_ value: JSONValue?) throws -> [PlaylistSummary] {
         try PluginModels.playlists(value, provider: provider).map {
@@ -63,7 +106,7 @@ extension ScriptPlatform: PlatformSongCatalog {
                 let chunk = unnamed[start..<min(start + 500, unnamed.count)]
                 do {
                     let value = try await checked("songs@1", "getSongs", .array(chunk.map { PluginModels.json(songs[$0]) }))
-                    let found = Dictionary(PluginModels.songs(value, provider: provider).map { ($0.platformHandle, $0) }) { first, _ in first }
+                    let found = Dictionary(await PluginModels.songsOffMain(value, provider: provider).map { ($0.platformHandle, $0) }) { first, _ in first }
                     for index in chunk { if let song = found[songs[index].platformHandle] { songs[index] = song } }
                 } catch where error is PluginError || error is MusicProviderError {
                     PluginRuntime.log.notice("plugin=\(self.manifest.id, privacy: .public) getSongs: \(error.localizedDescription, privacy: .public)")
@@ -91,7 +134,7 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
         switch kind {
         case .songs:
             let (value, total) = try await page("searchSongs")
-            return .init(songs: try tracks(value), albums: nil, artists: nil, playlists: nil,
+            return .init(songs: try await asyncTracks(value), albums: nil, artists: nil, playlists: nil,
                          songCount: total, albumCount: nil, artistCount: nil, playlistCount: nil)
         case .albums:
             let (value, total) = try await page("searchAlbums")
@@ -124,7 +167,7 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
             guard let liked = try await userPlaylists().first(where: { $0.specialType == 5 }) else { return [] }
             return try await PlatformCatalogStore.shared.playlistDetail(id: liked.id).playlist.tracks
         }
-        return try tracks(try await checked("library@1", "getLikedSongs"))
+        return try await asyncTracks(try await checked("library@1", "getLikedSongs"))
     }
 
     func likedSongs(among playlists: [PlaylistSummary]) async throws -> [Track] { try await likedSongs() }
@@ -207,7 +250,8 @@ extension ScriptPlatform: PlatformPlaylistReading, PlatformToplists, PlatformRec
         playlist.isSubscribed = value["isSubscribed"]?.bool ?? AccountStore.shared.isSubscribed(playlistID: id)
         let isChart = item.reference.pluginData?[PluginModels.kindKey]?.string == "chart" || store.catalog.charts.contains(id)
         let qishuiFeed = Self.qishuiRadioFeed(from: value["qishuiFeed"])
-        return .init(playlist: playlist, songs: PluginModels.songs(value["songs"] ?? value, provider: provider),
+        let parsedSongs = await PluginModels.songsOffMain(value["songs"] ?? value, provider: provider)
+        return .init(playlist: playlist, songs: parsedSongs,
                      qishuiFeed: qishuiFeed, isOwned: owned, isLiked: liked, isChart: isChart,
                      description: value["playlist"]?["description"]?.string)
     }
@@ -261,20 +305,20 @@ extension ScriptPlatform: PlatformPlaylistReading, PlatformToplists, PlatformRec
 
     func recommendedSongs() async throws -> [Track] {
         if has("recommendations@1", "getRecommendedSongs") {
-            return try tracks(try await checked("recommendations@1", "getRecommendedSongs"))
+            return try await asyncTracks(try await checked("recommendations@1", "getRecommendedSongs"))
         }
-        return try tracks(try await checked("recommendations@1", "getDailySongs"))
+        return try await asyncTracks(try await checked("recommendations@1", "getDailySongs"))
     }
 
     func dailySongs() async throws -> [Track] {
         if has("recommendations@1", "getDailySongs") {
-            return try tracks(try await checked("recommendations@1", "getDailySongs"))
+            return try await asyncTracks(try await checked("recommendations@1", "getDailySongs"))
         }
         return try await recommendedSongs()
     }
 
     func personalFM() async throws -> [Track] {
-        try tracks(try await checked("recommendations@1", "getPersonalFm"))
+        try await asyncTracks(try await checked("recommendations@1", "getPersonalFm"))
     }
 }
 
@@ -293,7 +337,7 @@ extension ScriptPlatform: PlatformRecommendationFeedback, PlatformSimilarSongs, 
 
     func similarSongs(id: Int, limit: Int) async throws -> [Track] {
         let song = try store.song(id)
-        return try tracks(try await checked("catalog@1", "getSimilarSongs", PluginModels.json(song), .number(Double(limit))))
+        return try await asyncTracks(try await checked("catalog@1", "getSimilarSongs", PluginModels.json(song), .number(Double(limit))))
     }
 
     func similarArtists(id: Int) async throws -> [ArtistSummary] {
@@ -305,7 +349,7 @@ extension ScriptPlatform: PlatformRecommendationFeedback, PlatformSimilarSongs, 
     func intelligenceList(songID: Int, playlistID: Int) async throws -> [Track] {
         let song = try store.song(songID)
         let playlist = (try? store.catalogPlaylist(playlistID)).map(PluginModels.json) ?? .null
-        return try tracks(try await checked("recommendations@1", "getIntelligenceList", PluginModels.json(song), playlist))
+        return try await asyncTracks(try await checked("recommendations@1", "getIntelligenceList", PluginModels.json(song), playlist))
     }
 }
 
@@ -318,14 +362,19 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
         let value = try await checked("catalog@1", "getAlbumDetail", PluginModels.json(item))
         let info = value["album"] ?? .null
         var metadata = PluginModels.album(info, provider: provider)
+        var catalogChanged = false
         if let read = metadata {
             // An album page that omits its date or cover keeps what its list entry said.
-            metadata = ProviderAlbum(id: read.id, name: read.name.isEmpty ? item.name : read.name,
-                                     artistName: read.artistName.isEmpty ? item.artistName : read.artistName,
-                                     coverURL: read.coverURL ?? item.coverURL, source: read.source,
-                                     trackCount: read.trackCount ?? item.trackCount, releaseType: read.releaseType ?? item.releaseType,
-                                     releaseDateMS: read.releaseDateMS ?? item.releaseDateMS)
-            store.catalog.albums[id] = metadata
+            let merged = ProviderAlbum(id: read.id, name: read.name.isEmpty ? item.name : read.name,
+                                       artistName: read.artistName.isEmpty ? item.artistName : read.artistName,
+                                       coverURL: read.coverURL ?? item.coverURL, source: read.source,
+                                       trackCount: read.trackCount ?? item.trackCount, releaseType: read.releaseType ?? item.releaseType,
+                                       releaseDateMS: read.releaseDateMS ?? item.releaseDateMS)
+            metadata = merged
+            if store.catalog.albums[id] != merged {
+                store.catalog.albums[id] = merged
+                catalogChanged = true
+            }
         }
         var object: [String: Any] = [
             "id": id, "name": metadata?.name ?? item.name,
@@ -333,19 +382,22 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             "description": info["description"]?.string ?? "", "company": info["company"]?.string ?? "",
             "publishTime": metadata?.releaseDateMS ?? 0, "subType": metadata?.releaseType ?? "",
         ]
-        let songs = try tracks(value["songs"])
+        let songs = try await asyncTracks(value["songs"])
         object["size"] = songs.count
         if let artist = PluginModels.artists(info["artists"] ?? (info["artist"].map { .array([$0]) } ?? nil), provider: provider).first {
             let artistID = PlatformCatalogStore.identifier(provider: provider, kind: "artist", value: artist.id)
             // Songs register their artists without a picture; the album's own credit may carry one.
             let known = store.catalog.artists[artistID]
-            if known == nil || (known?.coverURL == nil && artist.coverURL != nil) { store.catalog.artists[artistID] = artist }
+            if known == nil || (known?.coverURL == nil && artist.coverURL != nil) {
+                store.catalog.artists[artistID] = artist
+                catalogChanged = true
+            }
             object["artist"] = ["id": artistID, "name": artist.name,
                                 "picUrl": (artist.coverURL ?? known?.coverURL)?.absoluteString ?? ""]
         } else {
             object["artist"] = ["id": 0, "name": metadata?.artistName ?? item.artistName]
         }
-        store.persist()
+        if catalogChanged { store.persist() }
         return .init(album: try PlatformCatalogStore.decode(AlbumDetail.self, object), songs: songs)
     }
 
@@ -353,7 +405,10 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
         let item = try store.catalogArtist(id, on: provider)
         let value = try await checked("catalog@1", "getArtistDetail", PluginModels.json(item))
         let info = value["artist"] ?? .null
-        if let metadata = PluginModels.artist(info, provider: provider) { store.catalog.artists[id] = metadata; store.persist() }
+        if let metadata = PluginModels.artist(info, provider: provider), store.catalog.artists[id] != metadata {
+            store.catalog.artists[id] = metadata
+            store.persist()
+        }
         let summary = try PlatformCatalogStore.decode(ArtistSummary.self, [
             "id": id, "name": info["name"]?.string ?? item.name,
             "picUrl": PluginModels.url(info["coverUrl"])?.absoluteString ?? item.coverURL?.absoluteString ?? "",
@@ -361,7 +416,7 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             "alias": PluginModels.items(info["aliases"]).compactMap(\.string).filter { !$0.isEmpty },
             "musicSize": info["songCount"]?.int ?? 0, "albumSize": info["albumCount"]?.int ?? 0,
         ])
-        return .init(artist: summary, hotSongs: try tracks(value["songs"]))
+        return .init(artist: summary, hotSongs: try await asyncTracks(value["songs"]))
     }
 
     func artistAlbums(_ artist: ProviderArtist, limit: Int, offset: Int) async throws -> (albums: [ProviderAlbum], hasMore: Bool) {
@@ -540,8 +595,10 @@ extension ScriptPlatform: PlatformFavorites, PlatformPlaylistEditing, PlatformPl
         var item = try catalogPlaylist(id)
         _ = try await checked("mutations@1", "subscribePlaylist", PluginModels.json(item), .bool(subscribed))
         item.isSubscribed = subscribed
-        store.catalog.playlists[id] = item
-        store.persist()
+        if store.catalog.playlists[id] != item {
+            store.catalog.playlists[id] = item
+            store.persist()
+        }
         SidebarResources.libraryChanged()
     }
 
@@ -564,7 +621,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
         for block in descriptor.homeFeed {
             guard let entry = value[block.slot.rawValue] else { continue }
             switch block.layout {
-            case .songs: content[block.slot] = .songs(try tracks(entry))
+            case .songs: content[block.slot] = .songs(try await asyncTracks(entry))
             case .playlists:
                 var seen = Set<Int>()
                 content[block.slot] = .playlists(try summaries(entry).filter { seen.insert($0.id).inserted })
@@ -575,7 +632,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
 
     func homeSongs(areaID: Int) async throws -> [Track] {
         if has("coda.home@1", "getHomeSongs") {
-            return try tracks(try await checked("coda.home@1", "getHomeSongs", .number(Double(areaID))))
+            return try await asyncTracks(try await checked("coda.home@1", "getHomeSongs", .number(Double(areaID))))
         }
         guard areaID == 0, has("recommendations@1", "getRecommendedSongs") || has("recommendations@1", "getDailySongs") else {
             throw MusicProviderError.unsupported
@@ -813,7 +870,7 @@ extension ScriptPlatform: PlatformArtistTracks, PlatformArtistFollowState, Platf
         }
         let item = try store.catalogArtist(id, on: provider)
         let value = try await checked("catalog@1", "getArtistTracks", PluginModels.json(item), .number(Double(limit)), .number(Double(offset)))
-        let songs = try tracks(value["items"] ?? value)
+        let songs = try await asyncTracks(value["items"] ?? value)
         return (value["name"]?.string ?? item.name, songs, value["hasMore"]?.bool ?? (songs.count >= limit))
     }
 

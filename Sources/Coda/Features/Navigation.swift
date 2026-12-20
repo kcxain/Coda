@@ -743,7 +743,9 @@ private struct DesktopColumnContent<Content: View>: View {
             .environment(\.musicLibraryContentWidth, geometry.layout.width)
             .contentMargins(.top, 0, for: .scrollContent)
             .safeAreaInset(edge: .top, spacing: 0) {
-                Color.clear.frame(height: DesktopChromeLayout.topInset)
+                Color.clear
+                    .frame(height: DesktopChromeLayout.topInset)
+                    .allowsHitTesting(false)
             }
     }
 }

@@ -23,6 +23,7 @@ struct AlbumDetailView: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openDestination) private var openDestination
     @Environment(\.replaceDestination) private var replaceDestination
 
     private var isCompact: Bool { phoneLayout.isEnabled }
@@ -107,7 +108,7 @@ struct AlbumDetailView: View {
 
                             ProfileDetailCoverShelf(itemCount: otherAlbums.count, resetKey: albumID, loading: otherAlbumLoading) { visibleCount in
                                 ForEach(otherAlbums.prefix(visibleCount)) { item in
-                                    NavigationLink(value: Destination.album(item.id)) {
+                                    Button { openDestination(.album(item.id)) } label: {
                                         CoverCardBody(coverURL: item.picUrl?.resizedImageURL(384),
                                                       title: item.name,
                                                       subtitle: Formatters.date(fromMS: item.publishTime))

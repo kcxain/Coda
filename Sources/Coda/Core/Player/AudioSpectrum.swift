@@ -10,7 +10,7 @@ import os
 /// overwrite the new track's levels.
 @MainActor
 final class AudioSpectrum {
-    static let shared = AudioSpectrum()
+    static let shared = AudioSpectrum(samplingGate: sharedSamplingGate)
 
     /// Number of frequency bands behind the track-list bars. Read from the audio
     /// thread too, so it stays outside the actor's isolation.
@@ -20,6 +20,25 @@ final class AudioSpectrum {
     /// kick, bass line, voice and cymbals each move their own element.
     nonisolated static let backgroundBandCount = 6
 
+    fileprivate struct SamplingState: Sendable {
+        var consumers: Int
+        var environmentVisible: Bool
+        var playbackActive: Bool
+        var manualOverride: Bool?
+
+        var isEnabled: Bool {
+            if let manualOverride { return manualOverride }
+            return consumers > 0 && environmentVisible && playbackActive
+        }
+    }
+
+    /// Shared instance starts idle until a visible visualizer consumes it while playing.
+    private nonisolated static let sharedSamplingGate = OSAllocatedUnfairLock(
+        initialState: SamplingState(consumers: 0, environmentVisible: true, playbackActive: false, manualOverride: nil)
+    )
+
+    private nonisolated let samplingGate: OSAllocatedUnfairLock<SamplingState>
+
     /// Replaced for each new item rather than cleared.
     ///
     /// The outgoing track's tap keeps running until its player item is actually
@@ -28,8 +47,20 @@ final class AudioSpectrum {
     /// previous song for a moment as the new one starts. Handing the new item a
     /// fresh store leaves the old tap writing to one nobody reads, which it
     /// keeps alive on its own until it is finalized.
-    private var store = SpectrumStore()
-    init() {}
+    private var store: SpectrumStore
+
+    /// Standalone instances (used in tests) sample unconditionally.
+    convenience init() {
+        let gate = OSAllocatedUnfairLock(
+            initialState: SamplingState(consumers: 1, environmentVisible: true, playbackActive: true, manualOverride: nil)
+        )
+        self.init(samplingGate: gate)
+    }
+
+    private init(samplingGate: OSAllocatedUnfairLock<SamplingState>) {
+        self.samplingGate = samplingGate
+        self.store = SpectrumStore(samplingGate: samplingGate)
+    }
 
     /// True while the tap is actually delivering samples for the current track.
     var isLive: Bool { store.isLive }
@@ -76,13 +107,53 @@ final class AudioSpectrum {
         TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
     }
 
-    /// Set to false while the app is backgrounded or occluded so the audio tap
-    /// skips FFT work when no visualizer can be seen.
-    private nonisolated static let samplingEnabled = OSAllocatedUnfairLock(initialState: true)
-
+    /// True while FFT sampling is active for `shared` (visible, playing, and consumed).
     nonisolated static var isSamplingEnabled: Bool {
-        get { samplingEnabled.withLock { $0 } }
-        set { samplingEnabled.withLock { $0 = newValue } }
+        get { sharedSamplingGate.withLock { $0.isEnabled } }
+        set {
+            sharedSamplingGate.withLock { $0.manualOverride = newValue }
+            if !newValue {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { shared.clearLiveFlagIfDisabled() }
+                } else {
+                    Task { @MainActor in shared.clearLiveFlagIfDisabled() }
+                }
+            }
+        }
+    }
+
+    func setSamplingContext(visible: Bool, playing: Bool) {
+        let enabled = samplingGate.withLock { state -> Bool in
+            state.environmentVisible = visible
+            state.playbackActive = playing
+            return state.isEnabled
+        }
+        if !enabled { store.clearLiveFlag() }
+    }
+
+    nonisolated func beginConsuming() {
+        samplingGate.withLock { $0.consumers += 1 }
+    }
+
+    nonisolated func endConsuming() {
+        let disabled = samplingGate.withLock { state -> Bool in
+            state.consumers = max(0, state.consumers - 1)
+            return !state.isEnabled
+        }
+        if disabled { clearLiveFlagIfDisabled() }
+    }
+
+    private nonisolated func clearLiveFlagIfDisabled() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if !samplingGate.withLock({ $0.isEnabled }) { store.clearLiveFlag() }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self, !self.samplingGate.withLock({ $0.isEnabled }) else { return }
+                self.store.clearLiveFlag()
+            }
+        }
     }
 
     /// An isolated analyzer for a deck whose audio is not yet the displayed track
@@ -101,13 +172,14 @@ final class AudioSpectrum {
 
     /// Creates a detached analyzer without replacing the active track's spectrum.
     func makeDetachedChannel() -> Channel {
-        Channel(store: SpectrumStore())
+        Channel(store: SpectrumStore(samplingGate: samplingGate))
     }
 
     /// Switches the displayed spectrum to a previously prepared channel.
     func activate(_ channel: Channel) {
         store = channel.store
         tapState = .tapped
+        if !samplingGate.withLock({ $0.isEnabled }) { store.clearLiveFlag() }
     }
 
     /// The streaming player delivers decoded PCM directly, including cached files.
@@ -122,7 +194,7 @@ final class AudioSpectrum {
     /// bars hold still instead of falling back while the answer is unknown.
     func beginPreparing() {
         tapState = .preparing
-        store = SpectrumStore()
+        store = SpectrumStore(samplingGate: samplingGate)
     }
 
     /// Silences the bands without forgetting that the current item is tapped —
@@ -201,6 +273,7 @@ private final class SpectrumStore: @unchecked Sendable {
     private let levels: UnsafeMutablePointer<Float>
     /// Whether the tap has produced audio recently.
     private let liveFlag: UnsafeMutablePointer<Int32>
+    private let samplingGate: OSAllocatedUnfairLock<AudioSpectrum.SamplingState>
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -236,7 +309,8 @@ private final class SpectrumStore: @unchecked Sendable {
     /// Bar bands first, then the background bands. Onsets come from the bar bands.
     private static let totalBands = AudioSpectrum.bandCount + AudioSpectrum.backgroundBandCount
 
-    init() {
+    init(samplingGate: OSAllocatedUnfairLock<AudioSpectrum.SamplingState>) {
+        self.samplingGate = samplingGate
         let n = Self.fftSize
         levels = .allocate(capacity: Self.totalBands)
         levels.initialize(repeating: 0, count: Self.totalBands)
@@ -298,6 +372,10 @@ private final class SpectrumStore: @unchecked Sendable {
 
     var isLive: Bool { liveFlag.pointee != 0 }
 
+    func clearLiveFlag() {
+        liveFlag.pointee = 0
+    }
+
     func level(at index: Int) -> Float {
         guard index >= 0, index < Self.totalBands else { return 0 }
         return levels[index]
@@ -330,7 +408,12 @@ private final class SpectrumStore: @unchecked Sendable {
     /// first buffer of the list either way, which is the left channel there and
     /// the interleaved frames if the format ever changes under us.
     func ingest(_ buffer: AVAudioPCMBuffer) {
-        guard AudioSpectrum.isSamplingEnabled else { return }
+        guard samplingGate.withLock({ $0.isEnabled }) else {
+            if liveFlag.pointee != 0 { liveFlag.pointee = 0 }
+            ringFill = 0
+            hopCounter = 0
+            return
+        }
         adoptIfNeeded(buffer.format.streamDescription.pointee)
         process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
     }
@@ -491,14 +574,10 @@ private final class SpectrumStore: @unchecked Sendable {
             ringFill += count
             frame += count
             if ringFill == n {
-                if AudioSpectrum.isSamplingEnabled {
-                    let hopMultiplier = sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1
-                    hopCounter += 1
-                    if hopCounter >= hopMultiplier {
-                        analyze(blockFrames: (n / 2) * hopCounter)
-                        hopCounter = 0
-                    }
-                } else {
+                let hopMultiplier = sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1
+                hopCounter += 1
+                if hopCounter >= hopMultiplier {
+                    analyze(blockFrames: (n / 2) * hopCounter)
                     hopCounter = 0
                 }
                 memmove(ring, ring.advanced(by: n / 2), n / 2 * MemoryLayout<Float>.size)
