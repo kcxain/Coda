@@ -82,9 +82,11 @@ enum EncryptedAudio {
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 8
+        NetworkProxyPolicy.apply(.direct, to: configuration)
         return URLSession(configuration: configuration)
     }()
 
@@ -313,6 +315,13 @@ enum EncryptedAudio {
             return [
                 "Referer": "https://www.bilibili.com/",
                 "Origin": "https://www.bilibili.com",
+                "User-Agent": BilibiliConstants.userAgent
+            ]
+        }
+        if host.hasSuffix("googlevideo.com") || host.hasSuffix("youtube.com") {
+            return [
+                "Referer": "https://music.youtube.com/",
+                "Origin": "https://music.youtube.com",
                 "User-Agent": BilibiliConstants.userAgent
             ]
         }

@@ -58,12 +58,55 @@ struct NativePlatformAudioSource: AudioSource, Sendable {
     }
 }
 
+/// Explicit proxy routing policy:
+/// - QQ Music & Bilibili (domestic China APIs/CDNs) always connect `.direct` (bypassing system proxy).
+/// - YouTube Music & Google media always use `.systemProxy` (e.g. macOS HTTP/SOCKS proxy).
+enum NetworkProxyPolicy: Sendable {
+    case systemProxy
+    case direct
+
+    static func policy(for url: URL?) -> NetworkProxyPolicy {
+        guard let url, let host = url.host?.lowercased() else { return .systemProxy }
+        if host.hasSuffix("qq.com")
+            || host.hasSuffix("gtimg.cn")
+            || host.hasSuffix("qqmusic.qq.com")
+            || host.hasSuffix("weixin.qq.com")
+            || host.hasSuffix("bilibili.com")
+            || host.hasSuffix("bilivideo.com")
+            || host.hasSuffix("bilivideo.cn")
+            || host.hasSuffix("bilivideo.net")
+            || host.hasSuffix("hdslb.com")
+            || host.hasSuffix("biliapi.net")
+            || host.hasSuffix("biliapi.com")
+            || host.hasSuffix("szbdyd.com")
+            || url.path.contains("/upgcxcode/")
+        {
+            return .direct
+        }
+        return .systemProxy
+    }
+
+    static func apply(_ policy: NetworkProxyPolicy, to config: URLSessionConfiguration) {
+        if policy == .direct {
+            config.connectionProxyDictionary = [:]
+        }
+    }
+}
+
 /// Shared ephemeral URLSession factory for native platform clients:
-/// zero URLCache memory overhead, strict cookie isolation, no cross-account leakage.
+/// zero URLCache memory overhead, strict cookie isolation, explicit proxy policy.
 enum NativePlatformHTTP {
+    /// Shared direct-connect session for large media downloads/prefetch (QQ/Bilibili) with no URLCache.
+    static let directDownloadSession: URLSession = makeEphemeralSession(
+        requestTimeout: 30,
+        resourceTimeout: 600,
+        proxyPolicy: .direct
+    )
+
     static func makeEphemeralSession(
         requestTimeout: TimeInterval = 15,
         resourceTimeout: TimeInterval = 30,
+        proxyPolicy: NetworkProxyPolicy = .systemProxy,
         delegate: (any URLSessionDelegate)? = nil
     ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -74,6 +117,7 @@ enum NativePlatformHTTP {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = resourceTimeout
+        NetworkProxyPolicy.apply(proxyPolicy, to: config)
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 }

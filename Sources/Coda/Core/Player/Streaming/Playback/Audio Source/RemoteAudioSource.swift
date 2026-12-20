@@ -514,7 +514,10 @@ public class RemoteAudioSource: AudioStreamSource {
             var request = URLRequest(url: targetURL, timeoutInterval: 6)
             request.setValue("bytes=\(fileLength - 1024)-\(fileLength - 1)", forHTTPHeaderField: "Range")
             for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            let probeSession = NetworkProxyPolicy.policy(for: targetURL) == .direct
+                ? NativePlatformHTTP.directDownloadSession
+                : URLSession.shared
+            guard let (data, response) = try? await probeSession.data(for: request),
                   let http = response as? HTTPURLResponse, http.statusCode == 206, !data.isEmpty else { return }
             if let embedded = QMCDecryptor.embeddedKey(tail: [UInt8](data), fileSize: fileLength) {
                 audioSize.write { $0 = embedded.audioSize }
@@ -576,7 +579,9 @@ public class RemoteAudioSource: AudioStreamSource {
             urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
         }
         urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
+        if additionalRequestHeaders.isEmpty {
+            urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
+        }
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         if supportsSeek, seekOffset > 0 {
@@ -597,7 +602,9 @@ public class RemoteAudioSource: AudioStreamSource {
             urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
         }
         urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
+        if additionalRequestHeaders.isEmpty {
+            urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
+        }
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
         urlRequest.addValue("bytes=0-1", forHTTPHeaderField: "Range")
         return urlRequest

@@ -27,8 +27,10 @@ final class QQMusicClient: @unchecked Sendable {
     private var rememberedHost: (base: String, exp: Date)?
     private var loginValidityCache: (key: String, val: MusicAccountValidity, exp: Date)?
 
-    /// Dedicated ephemeral session with cookies disabled (headers are set explicitly per call).
-    private let session: URLSession = NativePlatformHTTP.makeEphemeralSession(requestTimeout: 20, resourceTimeout: 30)
+    /// Dedicated direct ephemeral session (bypasses system proxy; cookies set explicitly per call).
+    private let session: URLSession = NativePlatformHTTP.makeEphemeralSession(
+        requestTimeout: 20, resourceTimeout: 30, proxyPolicy: .direct
+    )
 
     /// Callback invoked on credential renewal so `QQMusicPlatform` can persist updated cookies.
     var onCredentialsRenewed: (@Sendable ([String: String]) -> Void)?

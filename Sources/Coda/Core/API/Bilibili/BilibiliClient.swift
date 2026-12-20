@@ -109,7 +109,7 @@ actor BilibiliClient {
     private let session: URLSession
     private let noRedirectDelegate = NoRedirectSessionDelegate()
     private lazy var noRedirectSession: URLSession = NativePlatformHTTP.makeEphemeralSession(
-        requestTimeout: 10, resourceTimeout: 15, delegate: noRedirectDelegate
+        requestTimeout: 10, resourceTimeout: 15, proxyPolicy: .direct, delegate: noRedirectDelegate
     )
 
     private var sessionCredentials: [String: String] = [:]
@@ -128,7 +128,9 @@ actor BilibiliClient {
     }()
 
     init() {
-        self.session = NativePlatformHTTP.makeEphemeralSession(requestTimeout: 15, resourceTimeout: 30)
+        self.session = NativePlatformHTTP.makeEphemeralSession(
+            requestTimeout: 15, resourceTimeout: 30, proxyPolicy: .direct
+        )
     }
 
     // MARK: - Session Management

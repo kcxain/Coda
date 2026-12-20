@@ -96,13 +96,32 @@ final class AudioFileStreamProcessor {
         guard let stream = audioFileStream,
               let entry = playerContext.audioReadingEntry else { return }
         let target = max(entry.seekRequest.time, 0)
-        let priming = Double(entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0)
-            / entry.audioStreamFormat.mSampleRate
+        let isFragmented = entry.isFragmentedMP4
+        let priming = isFragmented ? 0 : (Double(entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0)
+            / entry.audioStreamFormat.mSampleRate)
         var byteOffset: Int64 = 0
         var decodedStart: Double = 0
+        var reopenedWithInitSegment = false
+
+        // Fragmented MP4 (Bilibili/YouTube DASH): jump straight to the exact `moof`
+        // fragment from `sidx`, reopening AudioFileStream with the cached `[ftyp][moov]`
+        // init segment so multi-hour concerts seek in <0.3s without re-downloading from 0.
+        if isFragmented, target > 0, let info = entry.mp4FragmentedInfo,
+           let point = info.point(atOrBefore: target), point.byteOffset > 0 {
+            closeFileStreamIfNeeded()
+            entry.audioStreamState.processedDataFormat = false
+            if openFileStream(with: entry.audioFileHint) == noErr {
+                discontinuous = false
+                if parseFileStreamBytes(data: info.initSegment) == noErr {
+                    byteOffset = point.byteOffset
+                    decodedStart = point.time
+                    reopenedWithInitSegment = true
+                }
+            }
+        }
 
         // Warm the decoder before the target packet (MP3 uses a bit reservoir).
-        if target > 0, entry.packetDuration > 0 {
+        if !reopenedWithInitSegment, !isFragmented, target > 0, entry.packetDuration > 0 {
             let packet = max(Int64(floor((target + priming) / entry.packetDuration)) - 10, 0)
             var flags = AudioFileStreamSeekFlags()
             var offset: Int64 = 0
@@ -115,7 +134,7 @@ final class AudioFileStreamProcessor {
 
         // FLAC offsets are only ever estimated; the stream's own seek table
         // names an exact frame and its sample, so decoding starts there.
-        if byteOffset == 0, let table = entry.flacSeekTable,
+        if !reopenedWithInitSegment, byteOffset == 0, let table = entry.flacSeekTable,
            let point = table.point(atOrBefore: target + priming) {
             byteOffset = table.byteOffset(of: point)
             decodedStart = table.time(of: point)
@@ -123,13 +142,13 @@ final class AudioFileStreamProcessor {
 
         // An estimated byte offset cannot identify a lyric timestamp in VBR or
         // FLAC. Decode from the beginning instead of publishing a guessed time.
-        if byteOffset == 0 {
+        if !reopenedWithInitSegment, byteOffset == 0 {
             closeFileStreamIfNeeded()
             entry.audioStreamState.processedDataFormat = false
             _ = openFileStream(with: entry.audioFileHint)
         }
         if let converter = audioConverter { AudioConverterReset(converter) }
-        discontinuous = byteOffset > 0
+        discontinuous = !reopenedWithInitSegment && byteOffset > 0
         let targetFrame = Int((target * outputAudioFormat.mSampleRate).rounded())
             + Int((priming * outputAudioFormat.mSampleRate).rounded())
         let startFrame = Int((decodedStart * outputAudioFormat.mSampleRate).rounded())
@@ -260,6 +279,10 @@ final class AudioFileStreamProcessor {
     }
 
     private func processPacketTableInfo(entry: AudioEntry, fileStream: AudioFileStreamID) {
+        // On fragmented MP4 (e.g. Bilibili Hi-Res FLAC / DASH AAC), CoreAudio's
+        // PacketTableInfo only reports the first `moof` fragment (~5s). Storing it
+        // would clamp duration and drop every decoded frame after the first 5s.
+        guard !entry.isFragmentedMP4 else { return }
         var table = AudioFilePacketTableInfo()
         var size = UInt32(MemoryLayout.size(ofValue: table))
         guard AudioFileStreamGetProperty(fileStream, kAudioFileStreamProperty_PacketTableInfo, &size, &table) == noErr else { return }
@@ -621,9 +644,10 @@ final class AudioFileStreamProcessor {
     @inline(__always)
     private func fillUsedFrames(framesCount: UInt32) {
         guard let entry = playerContext.audioReadingEntry else { return }
+        let isFragmented = entry.isFragmentedMP4
         entry.lock.lock()
         var validFrames = framesCount
-        if let table = entry.audioStreamState.packetTableInfo, table.mNumberValidFrames > 0 {
+        if !isFragmented, let table = entry.audioStreamState.packetTableInfo, table.mNumberValidFrames > 0 {
             let duration = Double(table.mNumberValidFrames) / entry.audioStreamFormat.mSampleRate
             let remaining = max(Int(((duration - entry.seekTime) * outputAudioFormat.mSampleRate).rounded()) - entry.framesState.queued, 0)
             validFrames = min(validFrames, UInt32(remaining))

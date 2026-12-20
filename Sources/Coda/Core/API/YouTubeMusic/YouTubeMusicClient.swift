@@ -241,7 +241,9 @@ actor YouTubeMusicClient {
     private var pausedUntil: Date = .distantPast
 
     init(session: YouTubeMusicSession? = nil) {
-        self.http = NativePlatformHTTP.makeEphemeralSession(requestTimeout: 12, resourceTimeout: 20)
+        self.http = NativePlatformHTTP.makeEphemeralSession(
+            requestTimeout: 12, resourceTimeout: 20, proxyPolicy: .systemProxy
+        )
         self.session = session
         self.visitorData = session?.visitor ?? ""
     }

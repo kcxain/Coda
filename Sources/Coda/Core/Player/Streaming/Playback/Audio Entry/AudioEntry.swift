@@ -100,26 +100,44 @@ class AudioEntry {
             if seekTableCollector.isCollecting {
                 if offset == 0 { seekTableCollector = FLACSeekTableCollector() } else { seekTableCollector.abandon() }
             }
+            if mp4Collector.isCollecting {
+                if offset == 0 { mp4Collector = MP4FragmentedStreamCollector() } else { mp4Collector.abandon() }
+            }
         }
         source.delegate = self
         source.seek(at: offset)
     }
 
-    /// Separate from `lock` so FLAC header parsing on `sourceQueue` never contends
+    /// Separate from `lock` so FLAC/MP4 header parsing on `sourceQueue` never contends
     /// with the CoreAudio real-time render thread.
     private let seekTableLock = UnfairLock()
     /// The FLAC seek table read from the start of this entry's stream.
     private var seekTableCollector = FLACSeekTableCollector()
+    /// Fragmented MP4 (`mvex` / `sidx` / `initSegment`) info read from the start of the stream.
+    private var mp4Collector = MP4FragmentedStreamCollector()
 
     var flacSeekTable: FLACSeekTable? {
         seekTableLock.withLock { seekTableCollector.table }
     }
 
+    var isFragmentedMP4: Bool {
+        seekTableLock.withLock { mp4Collector.isFragmented }
+    }
+
+    var mp4FragmentedInfo: MP4FragmentedStreamInfo? {
+        seekTableLock.withLock { mp4Collector.info }
+    }
+
     /// Bytes just delivered by the source, in order.
     func noteStreamBytes(_ data: Data) {
-        guard audioFileHint == kAudioFileFLACType else { return }
+        let hint = audioFileHint
         seekTableLock.withLock {
-            if seekTableCollector.isCollecting { seekTableCollector.append(data) }
+            if hint == kAudioFileFLACType, seekTableCollector.isCollecting {
+                seekTableCollector.append(data)
+            }
+            if (hint == kAudioFileMPEG4Type || hint == kAudioFileM4AType || hint == 0), mp4Collector.isCollecting {
+                mp4Collector.append(data)
+            }
         }
     }
 
@@ -154,18 +172,23 @@ class AudioEntry {
     }
 
     func duration(allowEstimate: Bool = true) -> Double {
+        let fragmented = isFragmentedMP4
+        if fragmented, let sidxDuration = mp4FragmentedInfo?.duration, sidxDuration > 0 {
+            return sidxDuration
+        }
+
         lock.lock()
         guard sampleRate > 0 else {
             lock.unlock()
             return 0
         }
 
-        if let table = audioStreamState.packetTableInfo, table.mNumberValidFrames > 0 {
+        if !fragmented, let table = audioStreamState.packetTableInfo, table.mNumberValidFrames > 0 {
             let duration = Double(table.mNumberValidFrames) / audioStreamFormat.mSampleRate
             lock.unlock()
             return duration
         }
-        if let audioDataPacketOffset = audioStreamState.dataPacketOffset {
+        if !fragmented, let audioDataPacketOffset = audioStreamState.dataPacketOffset {
             let framesPerPacket = UInt64(audioStreamFormat.mFramesPerPacket)
             if audioDataPacketOffset > 0, framesPerPacket > 0 {
                 let duration = Double(audioDataPacketOffset * framesPerPacket) / audioStreamFormat.mSampleRate
@@ -183,11 +206,12 @@ class AudioEntry {
     }
 
     func audioDataLengthBytes() -> UInt {
-        if let byteCount = audioStreamState.dataByteCount {
+        if !isFragmentedMP4, let byteCount = audioStreamState.dataByteCount {
             return UInt(byteCount)
         }
         guard source.length > 0 else { return 0 }
-        return UInt(source.length) - UInt(audioStreamState.dataOffset)
+        let offset = UInt(max(0, audioStreamState.dataOffset))
+        return UInt(source.length) > offset ? UInt(source.length) - offset : UInt(source.length)
     }
 }
 

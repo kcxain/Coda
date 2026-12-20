@@ -2,43 +2,43 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 
-/// Tracks wheel, trackpad and live scroll activity without publishing anything,
-/// so hover handlers can consult it without re-rendering the views that read it.
+/// Tracks wheel and trackpad scroll activity without publishing anything,
+/// so hover handlers can suppress transient hover churn while scrolling fast
+/// without ever getting permanently stuck in a "scrolling" state.
 @MainActor
 enum ScrollActivity {
-    /// Hover entries are ignored for this long after the last scroll event,
-    /// which also covers the gaps between momentum events.
-    private static let settleInterval: TimeInterval = 0.2
+    private static let activeTimeout: TimeInterval = 0.14
+    private static let settleTimeout: TimeInterval = 0.06
     private static var lastScrollTime: TimeInterval = -.infinity
-    private static var liveScrollDepth = 0
+    private static var isWheelActive = false
     private static var monitor: Any?
-    private static var observers: [NSObjectProtocol] = []
 
     static var isScrolling: Bool {
         installIfNeeded()
-        return liveScrollDepth > 0
-            || ProcessInfo.processInfo.systemUptime - lastScrollTime < settleInterval
+        let elapsed = ProcessInfo.processInfo.systemUptime - lastScrollTime
+        guard elapsed >= 0 else { return false }
+        let limit = isWheelActive ? activeTimeout : settleTimeout
+        if elapsed >= limit {
+            isWheelActive = false
+            return false
+        }
+        return true
     }
 
     static func installIfNeeded() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            // Event timestamps share the system uptime clock.
-            ScrollActivity.lastScrollTime = event.timestamp
+            let now = ProcessInfo.processInfo.systemUptime
+            ScrollActivity.lastScrollTime = now
+            let phaseEnded = event.phase == .ended || event.phase == .cancelled
+            let momentumEnded = event.momentumPhase == .ended || event.momentumPhase == .cancelled
+            if momentumEnded || (phaseEnded && event.momentumPhase.isEmpty) {
+                ScrollActivity.isWheelActive = false
+            } else {
+                ScrollActivity.isWheelActive = true
+            }
             return event
         }
-        let center = NotificationCenter.default
-        observers = [
-            center.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { ScrollActivity.liveScrollDepth += 1 }
-            },
-            center.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated {
-                    ScrollActivity.liveScrollDepth = max(0, ScrollActivity.liveScrollDepth - 1)
-                    ScrollActivity.lastScrollTime = ProcessInfo.processInfo.systemUptime
-                }
-            },
-        ]
     }
 }
 
@@ -46,8 +46,16 @@ private struct ScrollAwareHoverModifier: ViewModifier {
     let action: (Bool) -> Void
     @State private var tracker = HoverTracker()
 
+    @MainActor
     private final class HoverTracker {
+        var isInside = false
         var isActive = false
+        var pendingActivation: Task<Void, Never>?
+
+        func cancelPending() {
+            pendingActivation?.cancel()
+            pendingActivation = nil
+        }
     }
 
     init(action: @escaping (Bool) -> Void) {
@@ -56,28 +64,64 @@ private struct ScrollAwareHoverModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        content.onHover { hovering in
-            if hovering {
-                guard !ScrollActivity.isScrolling, !tracker.isActive else { return }
-                tracker.isActive = true
-                action(true)
-            } else {
-                // Ignore exits for views whose entry was suppressed during scroll,
-                // avoiding redundant state writes and animations on every crossed row.
-                guard tracker.isActive else { return }
-                tracker.isActive = false
-                action(false)
+        content
+            .onHover { hovering in
+                if hovering {
+                    tracker.isInside = true
+                    if !ScrollActivity.isScrolling {
+                        tracker.cancelPending()
+                        guard !tracker.isActive else { return }
+                        tracker.isActive = true
+                        action(true)
+                    } else if tracker.pendingActivation == nil, !tracker.isActive {
+                        // Cursor entered right as a scroll was settling: wait briefly and
+                        // activate once scrolling stops if the pointer is still inside.
+                        tracker.pendingActivation = Task { @MainActor in
+                            for _ in 0..<6 {
+                                do { try await Task.sleep(for: .milliseconds(50)) }
+                                catch { return }
+                                guard tracker.isInside, !tracker.isActive else {
+                                    tracker.pendingActivation = nil
+                                    return
+                                }
+                                if !ScrollActivity.isScrolling {
+                                    tracker.pendingActivation = nil
+                                    tracker.isActive = true
+                                    action(true)
+                                    return
+                                }
+                            }
+                            tracker.pendingActivation = nil
+                            if tracker.isInside, !tracker.isActive {
+                                tracker.isActive = true
+                                action(true)
+                            }
+                        }
+                    }
+                } else {
+                    tracker.isInside = false
+                    tracker.cancelPending()
+                    guard tracker.isActive else { return }
+                    tracker.isActive = false
+                    action(false)
+                }
             }
-        }
+            .onDisappear {
+                tracker.isInside = false
+                tracker.cancelPending()
+                if tracker.isActive {
+                    tracker.isActive = false
+                    action(false)
+                }
+            }
     }
 }
 #endif
 
 extension View {
-    /// `onHover` that ignores pointer entries while content scrolls beneath a
-    /// stationary pointer. Otherwise every card and row crossed during a
-    /// scroll starts its own hover animation and shadow pass. Exits still
-    /// arrive for previously hovered views, so nothing stays highlighted.
+    /// `onHover` that ignores transient pointer entries while content scrolls
+    /// quickly beneath a stationary pointer, then activates cleanly as soon as
+    /// scrolling settles if the pointer remains over the view.
     func scrollAwareHover(perform action: @escaping (Bool) -> Void) -> some View {
         #if os(macOS)
         modifier(ScrollAwareHoverModifier(action: action))

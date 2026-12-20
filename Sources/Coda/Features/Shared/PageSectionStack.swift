@@ -192,43 +192,11 @@ private final class PageSectionView: NSHostingView<AnyView> {
             // Recover sections that moved back into view via resize/content change without a scroll event.
             setOffscreen(false)
         }
-        // AppKit asks every hosting view that moved in the window to lay out
-        // again. Off screen that can wait until the page rests.
-        if isBuilt, let loader, loader.isMoving, laidOutSize == bounds.size, !loader.isVisible(self) {
-            isStale = true
-            return
-        }
         laidOutSize = bounds.size
         super.layout()
     }
 
-    // MARK: Page movement
-
-    /// The position in the window changes on every scrolled frame, and SwiftUI
-    /// then updates all content below it. Nothing in a section needs it while
-    /// the page moves, so it keeps the last one until the page rests or is clicked.
-    private var windowOrigins: [NSPoint: NSPoint] = [:]
     private var laidOutSize: CGSize?
-    private var isStale = false
-
-    private var keepsPosition: Bool { isBuilt && loader?.isMoving == true && laidOutSize == bounds.size }
-
-    override func convert(_ point: NSPoint, to view: NSView?) -> NSPoint {
-        guard view == nil else { return super.convert(point, to: view) }
-        if keepsPosition, let origin = windowOrigins[point] {
-            isStale = true
-            return origin
-        }
-        let origin = super.convert(point, to: nil)
-        if windowOrigins.count > 16 { windowOrigins.removeAll() }
-        windowOrigins[point] = origin
-        return origin
-    }
-
-    override func convert(_ rect: NSRect, to view: NSView?) -> NSRect {
-        guard view == nil, keepsPosition else { return super.convert(rect, to: view) }
-        return NSRect(origin: convert(rect.origin, to: nil), size: rect.size)
-    }
 
     /// AppKit visits every native view in the window on each scrolled frame, for
     /// layout and for its tracking areas. It passes over the hidden ones.
@@ -236,45 +204,9 @@ private final class PageSectionView: NSHostingView<AnyView> {
     func setOffscreen(_ offscreen: Bool) {
         guard offscreen != isHidden, !offscreen || !isBuilt || laidOutSize == bounds.size else { return }
         isHidden = offscreen
-        if !offscreen, isStale { needsLayout = true }
-    }
-
-    func pageDidRest() {
-        guard isStale else { return }
-        isStale = false
-        needsLayout = true
-    }
-
-    /// While the page moves beneath a resting pointer, SwiftUI hit tests the
-    /// whole window for hover on every frame. Hover is ignored during a scroll
-    /// anyway (`scrollAwareHover`), so that search can stop at the section.
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let loader, loader.isMoving else { return super.hitTest(point) }
-        if isHoverLookup { return frame.contains(point) ? self : nil }
-        // Clicks and the start of a swipe must still find their real target.
-        loader.rest()
-        layoutSubtreeIfNeeded()
-        return super.hitTest(point)
-    }
-
-    /// Only a vertical scroll may skip the search, as the page takes it wherever
-    /// it lands. The page can still be gliding when a swipe sideways starts, and
-    /// the shelf has to get every event of that swipe.
-    private var isHoverLookup: Bool {
-        guard let loader, let event = NSApp.currentEvent else { return true }
-        switch event.type {
-        case .scrollWheel:
-            let isSideways = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            if event.phase.contains(.began) || event.phase.contains(.mayBegin) {
-                loader.isSidewaysSwipe = isSideways
-                return false
-            }
-            if isSideways { loader.isSidewaysSwipe = true }
-            // A mouse wheel has no phases; each step stands for itself.
-            let isWheelStep = event.phase.isEmpty && event.momentumPhase.isEmpty
-            return isWheelStep ? !isSideways : !loader.isSidewaysSwipe
-        case .mouseMoved, .mouseEntered, .mouseExited: return true
-        default: return false
+        if !offscreen {
+            needsLayout = true
+            updateTrackingAreas()
         }
     }
 }
@@ -293,8 +225,6 @@ private final class PageSectionLoader: NSObject {
     private weak var scrollView: NSScrollView?
     private let sections = NSHashTable<PageSectionView>.weakObjects()
     private var lastMove: TimeInterval = -.infinity
-    private(set) var isMoving = false
-    var isSidewaysSwipe = false
     private var isScheduled = false
 
     static func attached(to scrollView: NSScrollView) -> PageSectionLoader {
@@ -366,7 +296,6 @@ private final class PageSectionLoader: NSObject {
 
     @objc private func pageMoved() {
         lastMove = ProcessInfo.processInfo.systemUptime
-        isMoving = true
         for section in sections.allObjects {
             guard let distance = distance(to: section) else { continue }
             if distance <= 0, !section.isBuilt { section.build() }
@@ -387,15 +316,8 @@ private final class PageSectionLoader: NSObject {
 
     func isVisible(_ section: PageSectionView) -> Bool { distance(to: section).map { $0 <= 0 } ?? true }
 
-    func rest() {
-        guard isMoving else { return }
-        isMoving = false
-        sections.allObjects.forEach { $0.pageDidRest() }
-    }
-
     private func prepareNext() {
         guard ProcessInfo.processInfo.systemUptime - lastMove > 0.15 else { return schedule() }
-        rest()
         var next: (section: PageSectionView, distance: CGFloat)?
         for section in sections.allObjects {
             guard let distance = distance(to: section) else { continue }
