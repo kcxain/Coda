@@ -10,6 +10,7 @@ struct PlatformLoginSheet: View {
     let addsAccount: Bool
     @ObservedObject var session: PlatformLoginSession
     @ObservedObject var login: PlatformQRLogin
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(spacing: Theme.Spacing.section) {
@@ -64,15 +65,43 @@ struct PlatformLoginSheet: View {
     }
 
     private var web: some View {
-        VStack(spacing: Theme.Spacing.component) {
-            Image(systemName: "globe")
-                .font(.system(size: 34)).foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text("在平台的官方网页中登录，完成后会自动回到这里。密码只提交给平台，Coda 只保存登录凭证。")
+        let trimmed = login.cookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: Theme.Spacing.component) {
+            Text(login.prompt.isEmpty
+                 ? String(localized: "在浏览器打开平台官网登录并复制请求头中的 Cookie，粘贴到下方即可完成登录。Coda 仅在本地保存登录凭证。")
+                 : login.prompt)
                 .font(Theme.Typography.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+            if let helpURL = login.cookieHelpURL {
+                Button {
+                    openURL(helpURL)
+                } label: {
+                    Label("在浏览器打开官网", systemImage: "safari")
+                        .font(Theme.Typography.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $login.cookieInput)
+                    .font(.system(.caption, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 88, maxHeight: 120)
+                    .padding(8)
+                    .disabled(session.activity != nil || session.isSaving)
+                if login.cookieInput.isEmpty {
+                    Text("粘贴 Cookie（例如 SAPISID=...; __Secure-3PAPISID=...）")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
             LoginMessage(text: login.message)
-            LoginSubmitButton(title: "打开登录网页", isBusy: session.activity != nil || session.isSaving, isEnabled: true) {
+            LoginSubmitButton(title: "验证并登录", isBusy: session.activity != nil || session.isSaving, isEnabled: !trimmed.isEmpty) {
                 session.signInOnWeb(addsAccount: addsAccount)
             }
         }

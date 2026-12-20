@@ -1,14 +1,15 @@
 import Foundation
 
-/// Where a gray track's replacement audio can come from: the user's imported
-/// custom sources, or a platform's own stream source other than the track's own.
+/// Where a gray track's replacement audio can come from: another enabled
+/// native platform's own stream source.
 struct AudioSourceID: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
     let rawValue: String
     init(rawValue: String) { self.rawValue = rawValue }
 
-    static let custom = AudioSourceID(rawValue: "custom")
     static let netease = AudioSourceID(rawValue: "netease")
     static let qq = AudioSourceID(rawValue: "qq")
+    static let bilibili = AudioSourceID(rawValue: "bilibili")
+    static let youtubeMusic = AudioSourceID(rawValue: "youtube-music")
     static let kugou = AudioSourceID(rawValue: "kugou")
     static let qishui = AudioSourceID(rawValue: "qishui")
 
@@ -18,21 +19,18 @@ struct AudioSourceID: RawRepresentable, Hashable, Sendable, CustomStringConverti
         self.init(rawValue: platform.rawValue)
     }
 
-    /// The platform behind the source; nil for imported scripts and for
-    /// source-only plugins, which serve no platform of their own.
+    /// The platform behind the source.
     var platform: MusicProvider? {
-        guard self != .custom, let provider = MusicProvider(rawValue: rawValue), provider.isAvailable else { return nil }
+        guard let provider = MusicProvider(rawValue: rawValue), provider.isAvailable else { return nil }
         return provider
     }
 
     var displayName: String {
-        if self == .custom { return "自定义音源" }
-        return platform?.name ?? PluginSourceDirectory.name(rawValue) ?? rawValue
+        platform?.name ?? rawValue
     }
 
     var description: String { rawValue }
 
-    /// Imported sources: no account, tried before the platforms.
     var isImported: Bool { platform == nil }
 }
 
@@ -44,8 +42,6 @@ struct AudioSourceStream: Sendable, Equatable {
     var bitrate: Int? = nil
     /// The unified quality title, with the reported or estimated bitrate.
     var title: String? = nil
-    /// The script, platform and tier that gave the address, for a custom source.
-    var pin: CustomSourcePin? = nil
 }
 
 struct ResolvedAudioSource: Sendable {
@@ -56,8 +52,6 @@ struct ResolvedAudioSource: Sendable {
     let bitrate: Int?
     /// The unified quality title, with the reported or estimated bitrate.
     let title: String?
-    /// The script, platform and tier that gave the address, for a custom source.
-    let pin: CustomSourcePin?
 
     var displayName: String { id.displayName }
 
@@ -76,7 +70,6 @@ struct ResolvedAudioSource: Sendable {
         quality = stream.quality
         bitrate = stream.bitrate
         title = stream.title
-        pin = stream.pin
     }
 }
 

@@ -337,8 +337,6 @@ final class PlayerService: ObservableObject {
     /// The external loop owns failures of the stream it is opening.
     private var openingExternalGeneration: Int?
     @Published private(set) var currentExternalSourceID: AudioSourceID?
-    /// The custom source the user picked for the current song, if any.
-    @Published private(set) var pinnedSource: PinnedPlaybackSource?
     /// Where the stream being loaded came from, for the song cache to record.
     private var streamOrigin = AudioCacheOrigin()
     /// The resolve generation that already spent its one reload after a
@@ -878,7 +876,6 @@ final class PlayerService: ObservableObject {
         }
         let position = livePlaybackTime
         progress = position
-        pinnedSource = nil
         currentExternalSourceID = nil
         servedQishuiQualityOption = nil
         isTrial = false
@@ -915,7 +912,7 @@ final class PlayerService: ObservableObject {
         switch choice {
         case .platform(let id, let quality)?: return (id, quality)
         case nil:
-            guard let id = currentExternalSourceID ?? (settings.playbackSourceMode == .custom ? .custom : nil) else { return nil }
+            guard let id = currentExternalSourceID else { return nil }
             return (id, settings.preferredPlaybackQuality)
         default: return nil
         }
@@ -953,23 +950,7 @@ final class PlayerService: ObservableObject {
             var durationMS: Int?
             var trial = false
             var external: ResolvedAudioSource?
-            if case .custom(let pin)? = choice {
-                let resolved: ResolvedAudioSource
-                do {
-                    resolved = try await CustomAudioSource.resolve(track: track, pin: pin)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-                    ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(PlaybackFailure.describe(error))"))
-                    return
-                }
-                guard !Task.isCancelled, generation == resolveGeneration,
-                      currentTrack?.id == track.id, scope == offlineAccountScope else { return }
-                url = resolved.url
-                served = resolved.quality?.rawValue
-                external = resolved
-            } else if let (sourceID, wanted) = replacementTarget(choice) {
+            if let (sourceID, wanted) = replacementTarget(choice) {
                 // A gray track switches tiers on the source that is serving
                 // it; a chosen platform is asked for the chosen tier.
                 let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: wanted)
@@ -1018,7 +999,7 @@ final class PlayerService: ObservableObject {
             let actual = served.flatMap(AudioQuality.init(rawValue:))
             if choice == nil || external == nil, let served, served == servedQuality,
                external?.id == currentExternalSourceID, trial == isTrial {
-                if choice != nil { pinnedSource = nil; return }
+                if choice != nil { return }
                 if let actual, !alwaysHighest, actual != quality {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
                 }
@@ -1084,7 +1065,7 @@ final class PlayerService: ObservableObject {
             externalBitrate = external?.bitrate
             if let external { reportingBitrate = external.bitrate.map { $0 / 1000 } }
             currentExternalSourceID = external?.id
-            streamOrigin = AudioCacheOrigin(sourceID: external?.id, pin: external?.pin)
+            streamOrigin = AudioCacheOrigin(sourceID: external?.id)
             AudioSpectrum.shared.beginPreparing()
             let loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
                 generation: generation, resumeAt: position)
@@ -1092,11 +1073,6 @@ final class PlayerService: ObservableObject {
             if case .loaded = loaded {
                 scheduleLyricsResync()
                 persistState()
-                if case .custom(let pin)? = choice {
-                    pinnedSource = PinnedPlaybackSource(trackID: track.id, pin: pin)
-                } else {
-                    pinnedSource = external?.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
-                }
                 if choice != nil { ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: actual)) }
                 if let actual, !alwaysHighest, actual != quality {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
@@ -1788,8 +1764,7 @@ final class PlayerService: ObservableObject {
             }
 
             currentExternalSourceID = external.id
-            pinnedSource = external.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
-            streamOrigin = AudioCacheOrigin(sourceID: external.id, pin: external.pin, bestFor: streamOrigin.bestFor)
+            streamOrigin = AudioCacheOrigin(sourceID: external.id, bestFor: streamOrigin.bestFor)
             externalSource = external.displayName
             externalQualityTitle = external.title
             externalBitrate = external.bitrate
@@ -1826,7 +1801,7 @@ final class PlayerService: ObservableObject {
             }
             noteFailure(source: external.id, reason: loadError.map(PlaybackFailure.describe)
                         ?? String(localized: "音频无法播放"))
-            await attempts.streamFailed(external.id, pin: external.pin, track: track, error: loadError)
+            await attempts.streamFailed(external.id, track: track, error: loadError)
             currentExternalSourceID = nil
             externalSource = nil
             externalQualityTitle = nil
@@ -1860,9 +1835,8 @@ final class PlayerService: ObservableObject {
 
     private func handleUnplayable(_ track: Track) {
         consecutiveFailures += 1
-        let failure = playbackFailure ?? (SettingsManager.shared.playbackSourceMode.usesOfficial
-            ? PlaybackFailure(platform: PlaybackSourceResolver.platformName(track), official: String(localized: "没有返回播放地址"))
-            : PlaybackSourceResolver.noSourceFailure)
+        let failure = playbackFailure ?? PlaybackFailure(platform: PlaybackSourceResolver.platformName(track),
+                                                         official: String(localized: "没有返回播放地址"))
         PlaybackDiagnostics.note("unplayable \(track.id) streak=\(consecutiveFailures) playing=\(isPlaying) -> skip: \(failure.lines)")
         ToastCenter.shared.show(failure.message(for: track))
         guard isPlaying else {
@@ -2100,7 +2074,6 @@ final class PlayerService: ObservableObject {
         noteFailure(source: sourceID, reason: PlaybackFailure.describe(error))
         PlaybackDiagnostics.note("stream failed \(track.id) source=\(sourceID.rawValue) at=\(Int(progress)): \(PlaybackFailure.describe(error))")
         let resumeAt = progress > 1 ? progress : 0
-        let pin = pinnedSource.flatMap { $0.trackID == track.id ? $0.pin : nil }
         currentExternalSourceID = nil
         externalSource = nil
         clearEngine()
@@ -2111,7 +2084,7 @@ final class PlayerService: ObservableObject {
             return
         }
         Task {
-            await attempts.streamFailed(sourceID, pin: pin, track: track, error: error)
+            await attempts.streamFailed(sourceID, track: track, error: error)
             guard generation == resolveGeneration else { return }
             openAnotherSource(track, generation: generation, reason: nil, requiresActivePlayback: true, resumeAt: resumeAt)
         }
@@ -2523,7 +2496,7 @@ final class PlayerService: ObservableObject {
                 servedQuality: served,
                 source: external.map { AudioCacheSource.external($0.displayName) } ?? .netease,
                 servedBitrate: external?.bitrate,
-                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current))
+                origin: AudioCacheOrigin(sourceID: external?.id, bestFor: .current))
         }
         return incoming
     }
@@ -2608,7 +2581,6 @@ final class PlayerService: ObservableObject {
         servedQuality = incoming.servedQuality
         reportingBitrate = incoming.externalBitrate.map { $0 / 1000 }
         currentExternalSourceID = incoming.externalSourceID
-        pinnedSource = nil
         attempts.reset()
         playbackFailure = nil
         itemRetryGeneration = nil

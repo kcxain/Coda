@@ -83,12 +83,10 @@ struct AudioCacheBestCopyTests {
     @Test func theSourceIsRecordedWithTheFile() async throws {
         let (cache, directory) = makeCache()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let pin = CustomSourcePin(sourceID: "script", sourceName: "脚本", platform: "kw", token: "flac")
-        try await write(1, requested: "lossless", served: "lossless", source: .external("自定义音源"),
-                        origin: AudioCacheOrigin(sourceID: .custom, pin: pin, bestFor: strictLossless), into: cache)
+        try await write(1, requested: "lossless", served: "lossless", source: .external("QQ音乐"),
+                        origin: AudioCacheOrigin(sourceID: .qq, bestFor: strictLossless), into: cache)
         let metadata = try #require(try await cache.storedEntry(for: 1)?.metadata)
-        #expect(metadata.sourceID == "custom")
-        #expect(metadata.pin == pin)
+        #expect(metadata.sourceID == "qq")
         #expect(metadata.bestFor == strictLossless)
         #expect(metadata.bestCheckedAt != nil)
     }
@@ -96,10 +94,10 @@ struct AudioCacheBestCopyTests {
     @Test func entriesWrittenBeforeTheSourceWasRecordedStillDecode() throws {
         let legacy = Data(#"""
         {"trackID":1,"requestedQuality":"lossless","servedQuality":"lossless","source":{"netease":{}},
-         "fileName":"1-x.mp3","byteCount":10,"completedAt":0}
+         "fileName":"1-x.mp3","byteCount":10,"completedAt":0,"pin":{"sourceID":"x","sourceName":"y","platform":"wy","token":"flac"}}
         """#.utf8)
         let metadata = try JSONDecoder().decode(AudioCacheMetadata.self, from: legacy)
-        #expect(metadata.pin == nil && metadata.bestFor == nil)
+        #expect(metadata.sourceID == nil && metadata.bestFor == nil)
         #expect(AudioCache.satisfies(metadata, goal: strictLossless))
     }
 

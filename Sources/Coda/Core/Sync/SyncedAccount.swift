@@ -11,17 +11,25 @@ struct SyncedAccount: SyncedItem {
     var credentials: [String: String]
 
     var id: String { "\(provider.rawValue):\(userID)" }
-    var contentDigest: String { Self.digest(of: ScriptPlatform.credentials(of: account)) }
+    var contentDigest: String { Self.digest(of: Self.normalizedCredentials(of: account)) }
     func yields(to remote: SyncedAccount) -> Bool { true }
 
     var account: MusicAccount {
         MusicAccount(id: id, provider: provider, userID: userID, nickname: nickname, credentials: credentials, avatarURL: avatarURL)
     }
 
-    /// Well-formed without asking the platform: its plugin may arrive later.
+    /// Well-formed without asking the platform.
     var isValid: Bool {
         !userID.isEmpty && userID != "0" && !credentials.isEmpty
-            && ScriptPlatform.credentials(of: account).platformUserID == userID
+            && Self.normalizedCredentials(of: account).platformUserID == userID
+    }
+
+    private static func normalizedCredentials(of account: MusicAccount) -> [String: String] {
+        var credentials = account.credentials
+        if credentials.platformUserID.isEmpty, !account.userID.isEmpty, !credentials.isEmpty {
+            credentials["userid"] = account.userID
+        }
+        return credentials
     }
 }
 

@@ -172,8 +172,7 @@ final class DownloadManager: ObservableObject {
         self.metadata = metadata
         self.persistence = persistence
         self.transport = transport
-        self.resolver = resolver ?? { try await CustomSourceDownload.resource(track: $0, level: $1, accountScope: $2) }
-        checksCustomSource = resolver == nil
+        self.resolver = resolver ?? { try await NativeAudioDownload.resource(track: $0, level: $1, accountScope: $2) }
         self.metadataFetcher = metadataFetcher ?? { await metadata.fetchDisplayData(track: $0, scope: $1) }
         self.metadataReader = metadataReader ?? { await metadata.track(id: $0, scope: $1) }
         self.cachedTracks = cachedTracks
@@ -291,21 +290,15 @@ final class DownloadManager: ObservableObject {
         try? await persist()
     }
 
-    func enqueue(track: Track, quality: String, allowsMetered: Bool, pin: CustomSourcePin? = nil) async {
-        await enqueue(tracks: [track], owner: "single:\(track.id)", name: nil, quality: quality, allowsMetered: allowsMetered,
-                      pin: pin)
+    func enqueue(track: Track, quality: String, allowsMetered: Bool) async {
+        await enqueue(tracks: [track], owner: "single:\(track.id)", name: nil, quality: quality, allowsMetered: allowsMetered)
     }
 
     @discardableResult
-    func enqueue(tracks: [Track], owner: String, name: String?, quality: String, allowsMetered: Bool,
-                 pin: CustomSourcePin? = nil) async -> Bool {
+    func enqueue(tracks: [Track], owner: String, name: String?, quality: String, allowsMetered: Bool) async -> Bool {
         RunLog.info(.download, tracks.count == 1
                     ? "添加下载 \(PlaybackDiagnostics.name(tracks[0]))，音质 \(quality)\(allowsMetered ? "，允许蜂窝网络" : "")"
                     : "添加下载 \(tracks.count) 首（\(owner.split(separator: ":").first ?? "")），音质 \(quality)\(allowsMetered ? "，允许蜂窝网络" : "")")
-        guard await requiresCustomSource() else {
-            errorMessage = CustomSourceDownload.Failure.noSource.localizedDescription
-            return false
-        }
         await start()
         guard isReady, !tracks.isEmpty else { return false }
         if let name {
@@ -322,14 +315,6 @@ final class DownloadManager: ObservableObject {
         for track in tracks where seen.insert(track.id).inserted {
             if let i = existingIndexByTrack[track.id] {
                 catalog.jobs[i].owners.insert(owner)
-                if let pin, catalog.jobs[i].pin != pin, catalog.jobs[i].status != .complete {
-                    // Another source was picked: the old address and its bytes no longer apply.
-                    catalog.jobs[i].pin = pin
-                    if catalog.jobs[i].status.canResume {
-                        catalog.jobs[i].resetTransferState()
-                        try? await persistence.saveResumeData(nil, jobID: catalog.jobs[i].id)
-                    }
-                }
                 let job = catalog.jobs[i]
                 // A new explicit request resumes a paused/waiting shared job.
                 // Active requests can gain approval from another owner without
@@ -343,8 +328,7 @@ final class DownloadManager: ObservableObject {
                     else { resumableIDs.insert(job.id) }
                 }
             } else {
-                var job = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: allowsMetered)
-                job.pin = pin
+                let job = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: allowsMetered)
                 catalog.jobs.append(job)
             }
         }
@@ -362,14 +346,6 @@ final class DownloadManager: ObservableObject {
         publish()
         do { try await persist(); errorMessage = nil; schedule(); return true }
         catch { errorMessage = String(localized: "无法保存下载任务"); return false }
-    }
-
-    /// Tests inject their own resolver and need no imported source.
-    private let checksCustomSource: Bool
-
-    private func requiresCustomSource() async -> Bool {
-        guard checksCustomSource else { return true }
-        return await CustomAudioSource().isAvailable()
     }
 
     func pause(_ id: UUID) async {
@@ -677,12 +653,7 @@ final class DownloadManager: ObservableObject {
                 try await persist()
                 return
             }
-            let resource: OfflineAudioResource
-            if let pin = job.pin, checksCustomSource {
-                resource = try await CustomSourceDownload.resource(track: job.track, pin: pin, accountScope: scope)
-            } else {
-                resource = try await resolver(job.track, job.quality, scope)
-            }
+            let resource = try await resolver(job.track, job.quality, scope)
             guard current(job), let i = index(job.id) else { return }
             guard network.permits(catalog.jobs[i]) else {
                 catalog.jobs[i].status = .waitingNetwork
@@ -762,8 +733,8 @@ final class DownloadManager: ObservableObject {
             }
             let job = catalog.jobs[i]
             if job.status == .complete { transport.acknowledge(receipt); return }
-            // Custom sources label audio inconsistently; the full decode decides.
-            let acceptsType = descriptor.identity.source == CustomSourceDownload.source
+            let acceptsType = descriptor.identity.source == NativeAudioDownload.source
+                || descriptor.identity.source == "custom"
                 || descriptor.identity.format.accepts(mimeType: receipt.mimeType)
             guard [200, 206].contains(receipt.statusCode), acceptsType else {
                 transport.acknowledge(receipt)
@@ -939,10 +910,10 @@ final class DownloadManager: ObservableObject {
             }
             return withCode(String(localized: "音源拒绝了下载请求，请重试"), errorCode(rejected))
         }
-        if let failure = error as? CustomSourceDownload.Failure { return failure.localizedDescription }
+        if let failure = error as? NativeAudioDownload.Failure { return failure.localizedDescription }
         if let miss = error as? AudioSourceMiss { return miss.localizedDescription }
-        if error is CustomAudioSource.Failure || error is AudioSourceResolver.TimeoutError {
-            return String(localized: "自定义音源未能提供此歌曲：\(error.localizedDescription)")
+        if error is AudioSourceResolver.TimeoutError {
+            return String(localized: "音源未能提供此歌曲：\(error.localizedDescription)")
         }
         let code = (error as NSError).code
         if code == NSURLErrorCannotFindHost || code == NSURLErrorDNSLookupFailed {
@@ -951,7 +922,7 @@ final class DownloadManager: ObservableObject {
         if let reason = urlReason(error as NSError) {
             return withCode(String(localized: "下载失败：\(reason)"), errorCode(error))
         }
-        return withCode(String(localized: "下载失败，请检查网络或自定义音源后重试"), errorCode(error))
+        return withCode(String(localized: "下载失败，请检查网络后重试"), errorCode(error))
     }
 
     /// What a URL loading failure means to the user; the code still follows it.

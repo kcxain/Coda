@@ -51,10 +51,9 @@ struct AudioCacheMetadata: Codable, Equatable, Sendable {
     /// Bits per second the source reported for this stream; absent in older
     /// entries and when the source reported none.
     var servedBitrate: Int? = nil
-    /// The source that served the file and, for a custom source, the script,
-    /// platform and tier; absent in older entries and for the track's own platform.
+    /// The source that served the file; absent in older entries and for the
+    /// track's own platform.
     var sourceID: String? = nil
-    var pin: CustomSourcePin? = nil
     /// The goal the file was the best answer for, when every source was asked
     /// for it (`bestCheckedAt` says when): until that goes stale, playback
     /// takes this copy for the same goal without asking again.
@@ -65,7 +64,6 @@ struct AudioCacheMetadata: Codable, Equatable, Sendable {
 /// Where a cached file came from, and whether it was the best on offer.
 struct AudioCacheOrigin: Sendable, Equatable {
     var sourceID: AudioSourceID? = nil
-    var pin: CustomSourcePin? = nil
     /// The goal of a full resolution that chose this stream; nil when the
     /// user picked it, or after a better source failed.
     var bestFor: QualityRace.Goal? = nil
@@ -340,7 +338,6 @@ actor AudioCache {
             completedAt: .now,
             servedBitrate: session.servedBitrate,
             sourceID: session.origin.sourceID?.rawValue,
-            pin: session.origin.pin,
             bestFor: session.origin.bestFor,
             bestCheckedAt: session.origin.bestFor == nil ? nil : .now
         )

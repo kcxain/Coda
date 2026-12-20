@@ -242,87 +242,31 @@ struct CollectionSyncTests {
         #expect(!String(decoding: saved, as: UTF8.self).contains("very-secret-token"))
     }
 
-    // MARK: Plugins
-
-    private func plugin(_ version: String, digest: Character, approved: Bool = true) -> SyncedPlugin {
-        SyncedPlugin(package: .init(version: version, digest: String(repeating: digest, count: 64), origin: .file("x.codaplugin"),
-                                    approved: approved, states: ["qq": .enabled]))
-    }
-
-    @Test func uninstallAndUpdatesReachTheOtherDeviceAndOlderCopiesYield() async throws {
-        let home = Household<SyncedPlugin>(.plugins)
-        defer { home.tearDown() }
-        let mac = try await home.device(), phone = try await home.device()
-        let old = plugin("1.0.0", digest: "a"), new = plugin("1.0.1", digest: "b")
-        phone.list.items = ["qq": old]
-        mac.list.items = ["qq": new]
-        // The older copy publishes first; the newer one still wins on first contact.
-        for device in [phone, mac, phone] { try await device.round() }
-        #expect(phone.list.items["qq"] == new && mac.list.items["qq"] == new)
-        mac.list.items = [:]
-        mac.sync.recordRemoval("qq")
-        for device in [mac, phone] { try await device.round() }
-        #expect(phone.list.items.isEmpty && phone.list.removed == ["qq"])
-    }
-
-    @Test func packagesRoundTripWithTheirDigestAndUnsafeOnesAreRefused() async throws {
-        let home = Household<SyncedPlugin>(.plugins)
-        defer { home.tearDown() }
-        let mac = try await home.device(), phone = try await home.device()
-        let source = home.root.appendingPathComponent("source"), target = home.root.appendingPathComponent("target")
-        try FileManager.default.createDirectory(at: source.appendingPathComponent("lib"), withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: source.appendingPathComponent("plugin.json"))
-        try Data("main".utf8).write(to: source.appendingPathComponent("lib/index.js"))
-        try Data("sig".utf8).write(to: source.appendingPathComponent(PluginArchive.signatureFile))
-        let digest = try PluginArchive.digest(of: source)
-        let files = try PluginArchive.files(in: source)
-        #expect(Set(files.keys) == ["plugin.json", "lib/index.js", PluginArchive.signatureFile])
-
-        await #expect(throws: SyncError.self) { try await phone.repository.readPackage(digest, connectionID: phone.connection) }
-        try await mac.repository.writePackage(files, digest: digest, deviceID: mac.id, connectionID: mac.connection)
-        #expect(await mac.repository.hasPackage(digest, deviceID: mac.id))
-        let received = try await phone.repository.readPackage(digest, connectionID: phone.connection)
-        try PluginArchive.write(received, to: target)
-        #expect(try PluginArchive.digest(of: target) == digest)
-
-        await mac.repository.prunePackages(keeping: [digest], deviceID: mac.id)
-        #expect(await mac.repository.hasPackage(digest, deviceID: mac.id))
-        await mac.repository.prunePackages(keeping: [], deviceID: mac.id)
-        #expect(await !mac.repository.hasPackage(digest, deviceID: mac.id))
-
-        #expect(throws: PluginArchive.Failure.self) { try PluginArchive.write(["../escape.js": Data()], to: target) }
-        await #expect(throws: SyncError.self) {
-            try await mac.repository.writePackage(files, digest: "../../escape", deviceID: mac.id, connectionID: mac.connection)
-        }
-    }
-
     // MARK: Service
 
-    @Test func eachDeviceChoosesWhetherAccountsAndPluginsTakePart() async throws {
+    @Test func eachDeviceChoosesWhetherAccountsTakePart() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("coda-sync-choice-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let suites = ["coda-choice-a-\(UUID())", "coda-choice-b-\(UUID())"]
         defer { for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) } }
         let accounts = [FakeList<SyncedAccount>(), FakeList<SyncedAccount>()]
-        let plugins = [FakeList<SyncedPlugin>(), FakeList<SyncedPlugin>()]
         let identities = [UUID(), UUID()]
         func service(_ index: Int) throws -> SyncService {
             let identity = identities[index]
             return SyncService(defaults: try #require(UserDefaults(suiteName: suites[index])), accounts: accounts[index].source,
-                               plugins: plugins[index].source, deviceIdentity: { identity }, playbackContext: { (nil, nil) })
+                               deviceIdentity: { identity }, playbackContext: { (nil, nil) })
         }
         let mac = try service(0), phone = try service(1)
         let first = SyncedAccount.fixture("1"), second = SyncedAccount.fixture("2")
         accounts[0].items = [first.id: first, second.id: second]
-        plugins[0].items = ["qq": plugin("1.0.0", digest: "a")]
-        // Chosen before connecting: the phone takes plugins only.
+        // Chosen before connecting: the phone opts out of accounts.
         phone.setIncludesAccounts(false)
         for service in [mac, phone] {
             await service.connect(to: root)
             await service.setForeground(false)
         }
-        #expect(plugins[1].items == plugins[0].items && accounts[1].items.isEmpty)
-        #expect(try !service(1).includesAccounts && service(1).includesPlugins)
+        #expect(accounts[1].items.isEmpty)
+        #expect(try !service(1).includesAccounts)
 
         // Joining later takes over what is there.
         phone.setIncludesAccounts(true)
@@ -341,14 +285,12 @@ struct CollectionSyncTests {
         #expect(await phone.syncNow())
         #expect(accounts[1].items == [first.id: first] && accounts[0].items == [first.id: first])
 
-        // From here the two are independent, for accounts only.
+        // From here the two are independent.
         accounts[0].items = [:]
         mac.recordRemoval(first.id, from: .accounts)
-        plugins[0].items = [:]
-        mac.recordRemoval("qq", from: .plugins)
         #expect(await mac.syncNow())
         #expect(await phone.syncNow())
-        #expect(accounts[1].items == [first.id: first] && plugins[1].items.isEmpty)
+        #expect(accounts[1].items == [first.id: first])
         for service in [mac, phone] { await service.disable() }
     }
 

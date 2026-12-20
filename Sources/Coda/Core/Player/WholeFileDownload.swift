@@ -25,7 +25,7 @@ enum WholeFileDownload {
             return try await ContentDecryption.playable(url)
         }
         var request = URLRequest(url: url)
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(EncryptedAudio.userAgent, forHTTPHeaderField: "User-Agent")
         let (temporary, response) = try await session.download(for: request)
         defer { try? FileManager.default.removeItem(at: temporary) }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {

@@ -56,15 +56,10 @@ final class StreamAttempts {
 
     /// Excluded from the next resolution of this song.
     private(set) var excluded: Set<AudioSourceID> = []
-    private var customRetries = 0
-    /// Script tiers already asked again after a refusal, for this song.
-    private var askedAgain: Set<String> = []
 
     /// A new song starts with every source available.
     func reset() {
         excluded = []
-        customRetries = 0
-        askedAgain = []
     }
 
     /// A resolution's sources: those that failed and the one about to play.
@@ -72,32 +67,9 @@ final class StreamAttempts {
         excluded.formUnion(attempted)
     }
 
-    /// The stream `source` gave would not open or stopped. A custom source
-    /// only loses that script on that platform — one tier when the address
-    /// did not answer, every tier when the player could not read the file —
-    /// so the next resolution steps down a tier or uses another platform or
-    /// script; after a few failures, or for any other source, the whole
-    /// source is excluded.
-    func streamFailed(_ source: AudioSourceID, pin: CustomSourcePin?, track: Track, error: Error?) async {
-        if source == .custom, let pin, customRetries < Self.customRetryLimit {
-            customRetries += 1
-            let key = "\(pin.sourceID)|\(pin.platform)|\(pin.token)"
-            if Self.asksAgain(error), askedAgain.insert(key).inserted {
-                // The address itself expired: the same tier is asked for again.
-                await CustomSourceResults.shared.invalidate(AudioSourceQuery(track: track), pin)
-                PlaybackDiagnostics.note("retry \(track.id) custom \(pin.sourceName)/\(pin.platform)/\(pin.token) once more after "
-                    + "HTTP \(Self.refusalStatus(error) ?? 0) (\(customRetries)/\(Self.customRetryLimit))")
-                excluded.remove(.custom)
-                return
-            }
-            let wholePlatform = Self.playsAsWholeFile(error)
-            PlaybackDiagnostics.note("retry \(track.id) custom without \(pin.sourceName)/\(pin.platform)/\(wholePlatform ? "*" : pin.token) "
-                + "(\(customRetries)/\(Self.customRetryLimit))")
-            excluded.remove(.custom)
-            await CustomSourceResults.shared.markUnplayable(AudioSourceQuery(track: track), pin, wholePlatform: wholePlatform)
-        } else {
-            excluded.insert(source)
-            PlaybackDiagnostics.note("retry \(track.id) without \(source.rawValue)")
-        }
+    /// The stream `source` gave would not open or stopped: exclude it for this song.
+    func streamFailed(_ source: AudioSourceID, track: Track, error: Error?) async {
+        excluded.insert(source)
+        PlaybackDiagnostics.note("retry \(track.id) without \(source.rawValue)")
     }
 }

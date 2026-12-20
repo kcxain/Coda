@@ -3,10 +3,8 @@ import UniformTypeIdentifiers
 
 struct SyncSettingsSection: View {
     @ObservedObject private var sync = SyncService.shared
-    @ObservedObject private var plugins = PluginManager.shared
     @EnvironmentObject private var fileImporter: FilePicker
     @State private var connectionError: String?
-    @State private var confirmsPlugins = false
 
     private var errorMessage: String? { connectionError ?? sync.errorMessage }
 
@@ -32,9 +30,7 @@ struct SyncSettingsSection: View {
             }
             // Shown before sync is on too, so the choice comes before the first round.
             choice("同步账号", detail: "在一台设备上登录或退出，其他设备会跟着改变。关闭只影响本机：账号保持登录，本机上传的登录信息会从 iCloud 移除", isOn: sync.includesAccounts) { sync.setIncludesAccounts($0) }
-            choice("同步插件", detail: "在一台设备上安装、卸载或停用，其他设备会跟着改变。关闭只影响本机：已安装的插件会保留", isOn: sync.includesPlugins) { sync.setIncludesPlugins($0) }
             if sync.connected {
-                waitingPlugins
                 manualButton("立即上传", systemImage: "icloud.and.arrow.up", activity: .upload, done: "已上传到 iCloud") {
                     await sync.uploadNow()
                 }
@@ -63,23 +59,6 @@ struct SyncSettingsSection: View {
             Text(detail)
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder private var waitingPlugins: some View {
-        let waiting = plugins.pluginsAwaitingApproval
-        if !waiting.isEmpty {
-            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                Button("启用同步的插件（\(waiting.count)）") { confirmsPlugins = true }
-                Text(waiting.map(\.manifest.name.localized).joined(separator: "、"))
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .confirmationDialog("启用其他设备同步的插件？", isPresented: $confirmsPlugins, titleVisibility: .visible) {
-                Button("启用") { plugins.approveSyncedPlugins() }
-            } message: {
-                Text("你在其他设备上启用过这些插件。以后在其他设备上启用的插件和更新，也会在本机自动启用。插件的权限可在插件页查看。")
-            }
         }
     }
 

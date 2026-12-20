@@ -78,6 +78,8 @@ enum EncryptedAudio {
         throw Failure.noKey
     }
 
+    static let userAgent = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
+
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -89,7 +91,7 @@ enum EncryptedAudio {
     private static func embeddedKey(_ url: URL) async -> String? {
         var request = URLRequest(url: url)
         request.setValue("bytes=-1024", forHTTPHeaderField: "Range")
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let total = http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int($0) })
@@ -175,7 +177,7 @@ enum EncryptedAudio {
         let plainURL = remote(url)
         let id = cacheIdentity(remote: plainURL, key: spade)
         if let cached = qishuiStreamCache.get(id) { return cached }
-        guard let header = await QishuiAudio.fetchStreamHeader(plainURL, session: session, agent: CustomAudioSource.lxUserAgent),
+        guard let header = await QishuiAudio.fetchStreamHeader(plainURL, session: session, agent: Self.userAgent),
               let decryptor = try? QishuiAudio.StreamDecryptor(header: header, key: key) else { return nil }
         let context = QishuiStreamContext(decryptor: decryptor, initialData: header.data)
         qishuiStreamCache.set(id, context: context)
@@ -228,7 +230,7 @@ enum EncryptedAudio {
     static func probeQMCStart(_ url: URL, decryptor: QMCDecryptor) async -> Data? {
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         for (field, value) in downloadHeaders(for: url) { request.setValue(value, forHTTPHeaderField: field) }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
@@ -301,14 +303,24 @@ enum EncryptedAudio {
     }
 
     static func downloadHeaders(for url: URL) -> [String: String] {
-        guard let host = url.host?.lowercased(), host.contains("qq.com") || host.contains("qqmusic") else { return [:] }
-        return ["Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"]
+        guard let host = url.host?.lowercased() else { return [:] }
+        if host.contains("qq.com") || host.contains("qqmusic") {
+            return ["Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"]
+        }
+        if host.hasSuffix("bilivideo.com") || host.hasSuffix("bilivideo.cn") || host.hasSuffix("bilivideo.net") {
+            return [
+                "Referer": "https://www.bilibili.com/",
+                "Origin": "https://www.bilibili.com",
+                "User-Agent": BilibiliConstants.userAgent
+            ]
+        }
+        return [:]
     }
 
     /// The whole file, in four parts at once when it is large (a master-tier
     /// FLAC runs to 200 MB), else, or when the server refuses ranges, in one.
     private static func downloadWhole(_ url: URL) async throws -> URL {
-        let agent = CustomAudioSource.lxUserAgent
+        let agent = Self.userAgent
         let headers = downloadHeaders(for: url)
         var probe = URLRequest(url: url, timeoutInterval: 8)
         probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")

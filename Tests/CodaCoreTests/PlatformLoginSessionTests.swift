@@ -152,14 +152,14 @@ struct PlatformLoginSessionTests {
         #expect(session.activity == nil)
         #expect(try #require(login.resendDate).timeIntervalSinceNow > 30)
         login.smsCode = "123456"
-        login.signInError = PluginError.host("rejected", "wrong code")
+        login.signInError = NSError(domain: "TestLogin", code: 1, userInfo: [NSLocalizedDescriptionKey: "wrong code"])
         session.signInWithSms(addsAccount: true)
         try await settle()
         #expect(login.message == "wrong code")
         #expect(!session.isFinished)
-        // Closing the platform's page is not a failure.
+        // Cancelling the sign-in task is not a failure.
         session.select(.web, addsAccount: true)
-        login.signInError = PluginError.host("cancelled", "closed")
+        login.signInError = CancellationError()
         session.signInOnWeb(addsAccount: true)
         try await settle()
         #expect(login.message == nil)

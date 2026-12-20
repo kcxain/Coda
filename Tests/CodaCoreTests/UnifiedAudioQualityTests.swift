@@ -52,24 +52,6 @@ struct UnifiedAudioQualityTests {
         #expect(AudioQualityOption.unifiedTitle(quality: .sky, provider: .netease) == "全景声（沉浸环绕声）")
         #expect(AudioQualityOption.unifiedTitle(quality: .hires, provider: .kugou) == "Hi-Res")
         #expect(AudioQualityOption.unifiedTitle(quality: .jymaster, provider: .qq) == "母带")
-        #expect(CustomSourcePin.tokenTitle("flac24bit") == "Hi-Res（24bit）")
-        #expect(CustomSourcePin.tokenTitle("hires") == "Hi-Res")
-        #expect(CustomSourcePin.tokenTitle("master") == "母带")
-        #expect(CustomSourcePin.tokenTitle("atmos") == "全景声（杜比全景声）")
-        #expect(CustomSourcePin.tokenTitle("atmos_plus") == "全景声（臻品全景声）")
-    }
-    /// Every tier a script can list for one platform reads differently.
-    @Test func everyCustomSourceTierHasItsOwnTitle() {
-        let titles = LXQualityToken.all.filter { $0.aliasOf == nil }.map(\.title)
-        #expect(Set(titles).count == titles.count)
-        // A script listing a token and its alias shows the tier once.
-        let declared = ["128k", "320k", "flac", "flac24bit", "24bit", "hires", "jyeffect", "sky", "atmos_plus", "atmos", "spatial", "master", "jymaster"]
-        let listed = DownloadSourceSearch.tokens(declared: declared).map(CustomSourcePin.tokenTitle)
-        #expect(Set(listed).count == listed.count)
-    }
-    @Test func customSourceSummaryNamesTheBestTier() {
-        #expect(CustomSourcesSection.capabilitySummary(["wy": ["128k", "flac"], "qs": ["320k"]]) == "网易云、汽水 · 最高 无损")
-        #expect(CustomSourcesSection.capabilitySummary(["tx": ["flac", "flac24bit"]]) == "QQ 音乐 · 最高 Hi-Res（24bit）")
     }
     @Test func everyTierIsOfferedOnceInOrder() {
         let lower = AudioQualityOption(quality: .higher, title: "较高 · 192 kbps")

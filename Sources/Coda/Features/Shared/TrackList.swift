@@ -740,7 +740,7 @@ final class SpectrumBarsView: PlatformView {
 
     deinit {
         timer?.invalidate()
-        if isConsumingSpectrum { AudioSpectrum.shared.endConsuming() }
+        if isConsumingSpectrum { AudioSpectrum.endSharedConsuming() }
         #if os(iOS)
         let center = NotificationCenter.default
         for observer in backgroundObservers { center.removeObserver(observer) }

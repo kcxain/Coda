@@ -254,7 +254,7 @@ final class QueuePrefetcher {
             urlRequest.allowsExpensiveNetworkAccess = false
             urlRequest.allowsConstrainedNetworkAccess = false
             if lock != nil {
-                urlRequest.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+                urlRequest.setValue(EncryptedAudio.userAgent, forHTTPHeaderField: "User-Agent")
                 for (field, value) in EncryptedAudio.downloadHeaders(for: remoteURL) {
                     urlRequest.setValue(value, forHTTPHeaderField: field)
                 }
@@ -338,17 +338,14 @@ final class QueuePrefetcher {
     /// file arrives as its decrypted local copy, which the cache takes as it is.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         await MainActor.run { PlatformCatalogStore.shared.restore(track) }
-        // Behind playback in the custom sources' queue (`CustomSourcePriority`).
-        let resolution = await CustomSourcePriority.$current.withValue(.prefetch) {
-            await PlaybackSourceResolver.resolve(track, purpose: .prefetch)
-        }
+        let resolution = await PlaybackSourceResolver.resolve(track, purpose: .prefetch)
         if let source = resolution.external {
             let byteCount = source.url.isFileURL
                 ? Int64((try? source.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) : 0
             return .init(url: source.url, servedQuality: source.quality?.rawValue, byteCount: byteCount,
                          fileExtension: source.url.pathExtension.isEmpty ? nil : source.url.pathExtension,
                          cacheSource: .external(source.displayName), servedBitrate: source.bitrate,
-                         origin: AudioCacheOrigin(sourceID: source.id, pin: source.pin, bestFor: Self.goal(quality)))
+                         origin: AudioCacheOrigin(sourceID: source.id, bestFor: Self.goal(quality)))
         }
         guard let data = resolution.data, !resolution.isTrial, let url = resolution.url else { return nil }
         let byteCount = url.isFileURL

@@ -373,18 +373,4 @@ import Testing
         #expect(current.isFresh(at: now, activeProviders: [.amll, .qqMusic, .lrclib]))
         #expect(!current.isFresh(at: now, activeProviders: [.amll, .netease, .qqMusic, .lrclib]))
     }
-
-    @Test func pluginModelsLyricsHandlesQRCAndInstrumental() throws {
-        let qrc = JSONValue.object([
-            "main": .object(["format": .string("qrc"), "encrypted": .bool(false), "text": .string("[10000,2000]Hello (10000,500)world(10500,1500)")]),
-            "lrc": .string(""),
-            "translation": .string("[00:10.00]你好世界"),
-        ])
-        let parsed = LyricsParser.parse(try PluginModels.lyrics(qrc))
-        #expect(parsed.lines.first?.words?.count == 2)
-        #expect(parsed.lines.first?.translation == "你好世界")
-
-        let instrumental = JSONValue.object(["lrc": .string("[00:00:00]此歌曲为没有填词的纯音乐，请您欣赏")])
-        #expect(LyricsParser.parse(try PluginModels.lyrics(instrumental)).isInstrumental)
-    }
 }

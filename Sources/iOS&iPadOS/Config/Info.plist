@@ -21,29 +21,6 @@
     <array>
         <string>audio</string>
     </array>
-    <!-- .codaplugin packages (Settings ▸ 插件 ▸ 从文件安装). Without this the
-         file picker sees them as an unknown type and greys them out. -->
-    <key>UTExportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeIdentifier</key>
-            <string>wow.caicai.coda.plugin</string>
-            <key>UTTypeDescription</key>
-            <string>Coda Plugin</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.zip-archive</string>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>codaplugin</string>
-                </array>
-            </dict>
-        </dict>
-    </array>
     <!-- Expose the app's Documents folder in the Files app (On My iPhone ▸
          Coda) so a downloaded update IPA is findable and can be imported into
          a signing tool. (#73, #50) -->

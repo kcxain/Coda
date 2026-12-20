@@ -91,7 +91,7 @@ struct AudioSourceTrackMatcherTests {
     @MainActor @Test func sourcesMapToPlatforms() {
         TestPlatformRegistry.withDefaults {
             #expect(AudioSourceID.kugou.platform == .kugou)
-            #expect(AudioSourceID.custom.platform == nil)
+            #expect(AudioSourceID(rawValue: "unknown").platform == nil)
             #expect(AudioSourceID(platform: .bodian) == nil)
         }
     }

@@ -107,7 +107,7 @@ public class RemoteAudioSource: AudioStreamSource {
             let cleanURL = ContentDecryption.remote(url)
             self.url = cleanURL
             var mergedHeaders = EncryptedAudio.downloadHeaders(for: cleanURL)
-            mergedHeaders["User-Agent"] = CustomAudioSource.lxUserAgent
+            mergedHeaders["User-Agent"] = EncryptedAudio.userAgent
             for (k, v) in httpHeaders { mergedHeaders[k] = v }
             additionalRequestHeaders = mergedHeaders
         } else if ContentDecryption.scheme(of: url) == .qishui {
@@ -122,7 +122,7 @@ public class RemoteAudioSource: AudioStreamSource {
             }
             let cleanURL = ContentDecryption.remote(url)
             self.url = cleanURL
-            var mergedHeaders: [String: String] = ["User-Agent": CustomAudioSource.lxUserAgent]
+            var mergedHeaders: [String: String] = ["User-Agent": EncryptedAudio.userAgent]
             for (k, v) in httpHeaders { mergedHeaders[k] = v }
             additionalRequestHeaders = mergedHeaders
         } else {
@@ -131,7 +131,9 @@ public class RemoteAudioSource: AudioStreamSource {
             qishuiDecryptor = nil
             qishuiInitialData = nil
             self.url = url
-            additionalRequestHeaders = httpHeaders
+            var mergedHeaders = EncryptedAudio.downloadHeaders(for: url)
+            for (k, v) in httpHeaders { mergedHeaders[k] = v }
+            additionalRequestHeaders = mergedHeaders
         }
         self.httpMethod = httpMethod
         self.httpBody = httpBody

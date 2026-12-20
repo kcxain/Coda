@@ -143,6 +143,19 @@ final class AudioSpectrum {
         if disabled { clearLiveFlagIfDisabled() }
     }
 
+    /// Safe to call from `nonisolated deinit` without touching `@MainActor` `shared`.
+    nonisolated static func endSharedConsuming() {
+        let disabled = sharedSamplingGate.withLock { state -> Bool in
+            state.consumers = max(0, state.consumers - 1)
+            return !state.isEnabled
+        }
+        if disabled {
+            Task { @MainActor in
+                if !sharedSamplingGate.withLock({ $0.isEnabled }) { shared.store.clearLiveFlag() }
+            }
+        }
+    }
+
     private nonisolated func clearLiveFlagIfDisabled() {
         if Thread.isMainThread {
             MainActor.assumeIsolated {

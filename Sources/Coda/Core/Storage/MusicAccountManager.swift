@@ -56,6 +56,7 @@ final class MusicAccountManager: ObservableObject {
     private var syncedChanges: Set<String> = []
     private let key = "music.savedAccounts.v1"
     private init() {
+        NativePlatforms.registerAll()
         if let data = ProviderCredentialDefaults.shared.data(forKey: key), let saved = try? JSONDecoder().decode([MusicAccount].self, from: data) { accounts = saved }
     }
     var currentID: String? {

@@ -103,12 +103,6 @@ struct EncryptedAudioTests {
         #expect(QMCDecryptor.embeddedKey(tail: [UInt8](repeating: 0, count: 12) + Array("STag".utf8), fileSize: 16) == nil)
     }
 
-    @Test func asksQishuiForQishuiSongsFirst() {
-        let declared: LXScriptRuntime.Capabilities = ["wy": [], "qs": []]
-        #expect(CustomAudioSource.platforms(for: .qishui, declared: declared) == ["qs", "wy"])
-        #expect(CustomSourcePin.platformName("qs") == MusicProvider.qishui.name)
-    }
-
     // MARK: - Qishui streaming MP4 decryption
 
     private static func be32(_ value: UInt32) -> Data {

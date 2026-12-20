@@ -303,9 +303,11 @@ final class BackgroundDownloadTransport: DownloadTransport {
         request.allowsExpensiveNetworkAccess = allowsMetered
         request.allowsConstrainedNetworkAccess = allowsMetered
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        // Fetched the way LX Music's downloader fetches it.
-        if resource.descriptor.identity.source == CustomSourceDownload.source {
-            request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        if resource.descriptor.identity.source == NativeAudioDownload.source || resource.descriptor.identity.source == "custom" {
+            request.setValue(EncryptedAudio.userAgent, forHTTPHeaderField: "User-Agent")
+            for (field, value) in EncryptedAudio.downloadHeaders(for: preferred) {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
         }
         let session = foregroundSession ?? session
         let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)

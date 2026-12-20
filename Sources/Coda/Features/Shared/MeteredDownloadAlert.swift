@@ -42,8 +42,8 @@ final class MeteredDownloadCenter: ObservableObject {
     /// for Wi-Fi if the device later leaves it; one song never needs approval.
     /// Downloads need an enabled custom source and, once, the user's consent.
     func request(bulk: Bool, count: Int, network: DownloadNetworkState, run: @escaping (Bool) -> Void) {
-        guard CustomSourceStore.shared.hasEnabledSources else {
-            ToastCenter.shared.show(CustomSourceDownload.Failure.noSource.localizedDescription)
+        guard !PlatformRegistry.providers.isEmpty else {
+            ToastCenter.shared.show(NativeAudioDownload.Failure.noSource.localizedDescription)
             return
         }
         guard hasAcceptedNotice else {
@@ -57,11 +57,10 @@ final class MeteredDownloadCenter: ObservableObject {
         confirmNetwork(bulk: bulk, count: count, network: network, run: run)
     }
 
-    /// One song: opens the source list, so the user sees what every enabled
-    /// source offers before picking. Needs the same source and consent.
+    /// One song: opens the download quality picker.
     func chooseSource(for track: Track) {
-        guard CustomSourceStore.shared.hasEnabledSources else {
-            ToastCenter.shared.show(CustomSourceDownload.Failure.noSource.localizedDescription)
+        guard !PlatformRegistry.providers.isEmpty else {
+            ToastCenter.shared.show(NativeAudioDownload.Failure.noSource.localizedDescription)
             return
         }
         guard hasAcceptedNotice else {

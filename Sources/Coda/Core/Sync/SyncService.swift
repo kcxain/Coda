@@ -9,7 +9,7 @@ import Foundation
 
 @MainActor
 final class SyncService: ObservableObject {
-    static let shared = SyncService(defaults: .standard, accounts: .accounts { .shared }, plugins: .plugins { .shared })
+    static let shared = SyncService(defaults: .standard, accounts: .accounts { .shared })
 
     @Published private(set) var enabled: Bool
     @Published private(set) var sessions: [SyncRecord<PlaybackCheckpoint>] = []
@@ -22,7 +22,6 @@ final class SyncService: ObservableObject {
     @Published private(set) var lastSyncedAt: Date?
     /// What this device takes part in, chosen per device.
     @Published private(set) var includesAccounts: Bool
-    @Published private(set) var includesPlugins: Bool
     /// The connected folder's name: every device has to be in the same one.
     @Published private(set) var directoryName: String?
     @Published private(set) var resumingDeviceID: UUID?
@@ -37,7 +36,6 @@ final class SyncService: ObservableObject {
     private let deviceName: String
     private let preferencesSync: PreferencesSync
     private let accountSync: CollectionSync<SyncedAccount>
-    private let pluginSync: CollectionSync<SyncedPlugin>
     private var lastPublishedPlayback: PlaybackSession?
     private var hasPublishedPlayback = false
     private var subscriptions: Set<AnyCancellable> = []
@@ -66,13 +64,11 @@ final class SyncService: ObservableObject {
         static let identity = "sync.iCloudIdentity"
         static let lastSynced = "sync.lastSyncedAt"
         static let includesAccounts = "sync.includesAccounts"
-        static let includesPlugins = "sync.includesPlugins"
     }
 
     init(
         defaults: UserDefaults,
         accounts: SyncSource<SyncedAccount> = .empty,
-        plugins: SyncSource<SyncedPlugin> = .empty,
         deviceIdentity: @escaping @Sendable () async throws -> UUID = {
             try await SyncDeviceIdentity.load()
         },
@@ -84,9 +80,7 @@ final class SyncService: ObservableObject {
         }) {
         self.defaults = defaults
         accountSync = CollectionSync(domain: .accounts, source: accounts, defaults: defaults)
-        pluginSync = CollectionSync(domain: .plugins, source: plugins, defaults: defaults)
         includesAccounts = defaults.object(forKey: Keys.includesAccounts) as? Bool ?? true
-        includesPlugins = defaults.object(forKey: Keys.includesPlugins) as? Bool ?? true
         lastSyncedAt = defaults.object(forKey: Keys.lastSynced) as? Date
         self.deviceIdentity = deviceIdentity
         self.playbackContext = playbackContext
@@ -152,14 +146,6 @@ final class SyncService: ObservableObject {
         // Accounts received before the app finished starting wait for this.
         account.$isBootstrapped.removeDuplicates().filter { $0 }.sink { [weak self] _ in
             self?.scheduleSync(SyncRequest(refreshDomains: [.accounts]))
-        }.store(in: &subscriptions)
-        let plugins = PluginManager.shared
-        Publishers.MergeMany([
-            plugins.$plugins.map { _ in () }.eraseToAnyPublisher(),
-            plugins.$states.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
-            plugins.$indexes.map { _ in () }.eraseToAnyPublisher(),
-        ]).dropFirst(3).sink { [weak self] in
-            self?.scheduleSync(SyncRequest(publicationDomains: [.plugins]))
         }.store(in: &subscriptions)
         guard enabled else { return }
         if await disconnectChangedIdentity() { return }
@@ -247,7 +233,6 @@ final class SyncService: ObservableObject {
         revisionClock = nil
         preferencesSync.resetConnection()
         accountSync.resetConnection()
-        pluginSync.resetConnection()
         lastPublishedPlayback = nil
         hasPublishedPlayback = false
         errorMessage = nil
@@ -317,30 +302,19 @@ final class SyncService: ObservableObject {
         case .accounts:
             guard includesAccounts else { return }
             accountSync.recordRemoval(id)
-        case .plugins:
-            guard includesPlugins else { return }
-            pluginSync.recordRemoval(id)
         case .playback, .preferences: return
         }
         scheduleSync(SyncRequest(publicationDomains: [domain]))
     }
 
-    /// Turning one off only stops this device: it keeps its accounts or
-    /// plugins, and so do the others.
+    /// Turning this off only stops this device: it keeps its accounts,
+    /// and so do the others.
     func setIncludesAccounts(_ included: Bool) {
         guard included != includesAccounts else { return }
         includesAccounts = included
         defaults.set(included, forKey: Keys.includesAccounts)
         RunLog.info(.sync, included ? "开启账号同步" : "关闭账号同步")
         scheduleSync(SyncRequest(refreshDomains: [.accounts], publicationDomains: [.accounts]))
-    }
-
-    func setIncludesPlugins(_ included: Bool) {
-        guard included != includesPlugins else { return }
-        includesPlugins = included
-        defaults.set(included, forKey: Keys.includesPlugins)
-        RunLog.info(.sync, included ? "开启插件同步" : "关闭插件同步")
-        scheduleSync(SyncRequest(refreshDomains: [.plugins], publicationDomains: [.plugins]))
     }
 
     /// Writes everything this device has to the folder again, changed or not.
@@ -350,7 +324,6 @@ final class SyncService: ObservableObject {
         await runManually(.upload) {
             lastPublishedPlayback = nil
             preferencesSync.forcePublication()
-            pluginSync.forcePublication()
             accountSync.forcePublication()
             await synchronizeNow(refreshing: [])
         }
@@ -359,7 +332,6 @@ final class SyncService: ObservableObject {
     /// Takes in what the other devices published, then publishes this one's changes.
     func syncNow() async -> Bool {
         await runManually(.sync) {
-            pluginSync.retryRejected()
             accountSync.retryRejected()
             await synchronizeNow()
         }
@@ -459,14 +431,8 @@ final class SyncService: ObservableObject {
                     try await synchronizePlayback(
                         refreshing: request.refreshDomains.contains(domain),
                         publishing: request.publicationDomains.contains(domain), connectionID: connectionID, clock: clock)
-                case .plugins where !includesPlugins:
-                    try await pluginSync.withdraw(repository: repository, connectionID: connectionID, clock: clock)
                 case .accounts where !includesAccounts:
                     try await accountSync.withdraw(repository: repository, connectionID: connectionID, clock: clock)
-                case .plugins:
-                    try await pluginSync.synchronize(
-                        reading: request.refreshDomains.contains(domain),
-                        repository: repository, connectionID: connectionID, clock: clock)
                 case .accounts:
                     try await accountSync.synchronize(
                         reading: request.refreshDomains.contains(domain),
@@ -564,9 +530,7 @@ final class SyncService: ObservableObject {
                     self.foreground || PlayerService.shared.isPlaying
                 else { return }
                 let affectedDomains: Set<SyncRepository.Domain>
-                if url.lastPathComponent == "Packages" || url.deletingLastPathComponent().lastPathComponent == "Packages" {
-                    affectedDomains = [.plugins]
-                } else if url.lastPathComponent == "Queues" || url.deletingLastPathComponent().lastPathComponent == "Queues" {
+                if url.lastPathComponent == "Queues" || url.deletingLastPathComponent().lastPathComponent == "Queues" {
                     affectedDomains = [.playback]
                 } else if let domain = SyncRepository.Domain(rawValue: url.deletingPathExtension().lastPathComponent) {
                     affectedDomains = [domain]

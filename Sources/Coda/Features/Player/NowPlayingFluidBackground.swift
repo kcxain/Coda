@@ -651,7 +651,7 @@ final class FluidBackgroundNativeView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     deinit {
         NotificationCenter.default.removeObserver(self)
-        if isConsumingSpectrum { AudioSpectrum.shared.endConsuming() }
+        if isConsumingSpectrum { AudioSpectrum.endSharedConsuming() }
         if link != nil { RenderActivity.change("动态背景", from: true, to: false) }
         link?.invalidate()
         initialization?.cancel()

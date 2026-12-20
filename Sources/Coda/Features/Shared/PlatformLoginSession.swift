@@ -150,8 +150,6 @@ final class PlatformLoginSession: ObservableObject {
                     await self?.save(confirmed, provider: provider, login: login, addsAccount: addsAccount)
                 }
             } catch is CancellationError {
-            } catch let error as PluginError where error.code == "cancelled" && login.method != .qr {
-                // The user closed the platform's page.
             } catch {
                 if !Task.isCancelled {
                     RunLog.error(.account, "\(provider.name) 登录失败（\(login.method.rawValue)）：\(RunLog.describe(error))")

@@ -2062,7 +2062,6 @@ struct NowPlayingScrubber: View {
 /// Shared by the iPad/iPhone detail controls and the desktop detail menu.
 private struct LyricsSourceMenu: View {
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var plugins = PluginManager.shared
 
     private var selectedSourceTitle: String {
         let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
@@ -2074,8 +2073,7 @@ private struct LyricsSourceMenu: View {
     }
 
     private var sources: [LyricsSource] {
-        _ = plugins.lyricProviders
-        return LyricsSource.menuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
+        LyricsSource.menuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
     }
 
     var body: some View {

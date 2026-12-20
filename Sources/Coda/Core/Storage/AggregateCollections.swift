@@ -151,10 +151,7 @@ final class AggregateCollections: ObservableObject {
         case nil: break
         }
         if failure is CancellationError { return }
-        // An expired login says so; other failures keep the generic retry hint.
-        library.error = failure.map {
-            ($0 as? PluginError)?.code == "auth-required" ? $0.localizedDescription : String(localized: "收藏加载失败，请重试")
-        }
+        library.error = failure.map { _ in String(localized: "收藏加载失败，请重试") }
         libraries[provider] = library
         success = failure == nil
         await rebuild()

@@ -52,9 +52,9 @@ struct OfflineAudioIdentity: Codable, Hashable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Sources whose files count as downloads. NetEase and KuGou remain for
-    /// files downloaded before downloads moved to custom sources.
-    static let downloadSources: Set<String> = ["netease", "kugou", CustomSourceDownload.source]
+    /// Sources whose files count as downloads. NetEase, KuGou, and legacy custom
+    /// entries remain accepted so previously downloaded files stay playable.
+    static let downloadSources: Set<String> = ["netease", "kugou", NativeAudioDownload.source, "custom"]
 
     var scopeDirectory: String {
         SHA256.hash(data: Data(accountScope.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -67,11 +67,12 @@ struct OfflineAudioDescriptor: Codable, Equatable {
     let duration: TimeInterval
 
     func validate() throws {
+        let isNativeOrLegacyCustom = identity.source == NativeAudioDownload.source || identity.source == "custom"
         let validTrack = (identity.source == "netease" && identity.trackID > 0)
             || (identity.source == "kugou" && identity.trackID < 0 && identity.accountScope.hasPrefix("kugou:"))
-            || (identity.source == CustomSourceDownload.source && identity.trackID != 0)
-        // Custom sources report no checksum; size, decoding and duration still apply.
-        let validChecksum = identity.source == CustomSourceDownload.source && identity.contentMD5.isEmpty
+            || (isNativeOrLegacyCustom && identity.trackID != 0)
+        // Native downloads report no checksum; size, decoding and duration still apply.
+        let validChecksum = (isNativeOrLegacyCustom && identity.contentMD5.isEmpty)
             || (identity.contentMD5.count == 32 && identity.contentMD5.allSatisfy({ $0.isASCII && $0.isHexDigit }))
         guard !identity.accountScope.isEmpty, validTrack, !identity.quality.isEmpty, validChecksum,
               byteCount > 0, byteCount <= 2_000_000_000,

@@ -117,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        NativePlatforms.registerAll()
         RunLog.recordLaunch()
         PerformanceMonitor.shared.start()
         // Drive NSApp.appearance from the setting so the NATIVE window chrome

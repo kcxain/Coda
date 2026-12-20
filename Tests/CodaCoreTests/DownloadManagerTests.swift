@@ -194,25 +194,14 @@ struct DownloadManagerTests {
         #expect(h.transport.started.isEmpty)
     }
 
-    @Test func aPickedSourceStaysWithTheJobAndAnotherPickReplacesIt() async throws {
+    @Test func legacyDownloadCatalogWithPinStillDecodes() throws {
         let h = try DownloadHarness(online: false)
         defer { h.close() }
-        let first = CustomSourcePin(sourceID: "a", sourceName: "甲", platform: "wy", token: "flac")
-        await h.manager.enqueue(track: h.track, quality: "lossless", allowsMetered: false, pin: first)
-        #expect(h.manager.jobs.first?.pin == first)
-        #expect(try await h.persistence.load().jobs.first?.pin == first)
-        let id = try #require(h.manager.jobs.first?.id)
-        await h.manager.pause(id)
-        let second = CustomSourcePin(sourceID: "b", sourceName: "乙", platform: "tx", token: "flac")
-        await h.manager.enqueue(track: h.track, quality: "lossless", allowsMetered: false, pin: second)
-        #expect(h.manager.jobs.count == 1 && h.manager.jobs.first?.pin == second)
-        #expect(try await h.persistence.load().jobs.first?.pin == second)
-        // Catalogs written before sources could be picked still load.
-        let legacy = try JSONEncoder().encode(DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false))
-        var object = try #require(try JSONSerialization.jsonObject(with: legacy) as? [String: Any])
-        object.removeValue(forKey: "pin")
+        let encoded = try JSONEncoder().encode(DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false))
+        var object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object["pin"] = ["sourceID": "a", "sourceName": "甲", "platform": "wy", "token": "flac"]
         let decoded = try JSONDecoder().decode(DownloadJob.self, from: JSONSerialization.data(withJSONObject: object))
-        #expect(decoded.pin == nil)
+        #expect(decoded.track.id == h.track.id && decoded.quality == "exhigh")
     }
 
     @Test func removingAnEarlierJobDuringPreparationKeepsTheRemainingJobIdentity() async throws {

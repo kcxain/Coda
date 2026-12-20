@@ -110,6 +110,7 @@ final class AccountStore: ObservableObject {
     }
 
     private init() {
+        NativePlatforms.registerAll()
         // The last account bound to these credentials shows until the platform answers.
         if let fingerprint = provider.descriptor.sessionFingerprint,
            let snapshot = AccountSnapshotStorage.shared.load(fingerprint: fingerprint()) {
@@ -139,8 +140,8 @@ final class AccountStore: ObservableObject {
 
     /// Called at launch and after login succeeds.
     func bootstrap() async {
-        // Plugin platforms register first, so their saved logins restore.
-        await PluginManager.shared.bootstrap()
+        // Built-in native platforms register first, so their saved logins restore.
+        NativePlatforms.registerAll()
         observeLibraryNetwork()
         // Adopting another base account bootstraps that one instead.
         if await AggregateMode.shared.adoptBase() { return }
@@ -290,10 +291,8 @@ final class AccountStore: ObservableObject {
         guard sublistsRefresh.accepts(ticket), scope == offlineScope else { return }
         let fetchedAlbums = try? albumResult.get(), fetchedArtists = try? artistResult.get()
         success = fetchedAlbums != nil && fetchedArtists != nil
-        // An expired login says so; other failures keep the generic retry hint.
         let errors: [Error?] = [albumResult.failure, artistResult.failure]
-        let expiredError = errors.compactMap { $0 }.first { ($0 as? PluginError)?.code == "auth-required" }
-        let nextError = success ? nil : expiredError?.localizedDescription ?? String(localized: "收藏加载失败，请重试")
+        let nextError = success ? nil : String(localized: "收藏加载失败，请重试")
         if sublistsError != nextError { sublistsError = nextError }
         if !success {
             let reason = errors.compactMap { $0.map(RunLog.describe) }.joined(separator: "；")

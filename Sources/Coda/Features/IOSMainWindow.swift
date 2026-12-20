@@ -884,7 +884,6 @@ public struct IOSMainWindow: View {
             .environment(\.openLogin, loginRouter.action { showLogin = true })
             .environment(\.openDestination, destinationRouter.action(openDestination))
             .modifier(PlaybackLifecycle())
-            .modifier(PluginInterfaceHost())
             .modifier(PlayerChromeGate { ScreenAwake(enabled: settings.keepNowPlayingAwake && $0) })
             .task {
                 // Prepare independently of authentication/download setup and page transitions.

@@ -20,9 +20,7 @@ struct PlatformCapabilityTests {
     }
 
     @Test func adoptedCapabilitiesHaveARegisteredFeature() {
-        // A plugin platform adopts every capability and registers what its plugin
-        // serves; other suites register such platforms while this one runs.
-        for provider in adapters where !(provider.platform is ScriptPlatform) {
+        for provider in adapters {
             for requirement in PlatformCapabilityContract.requirements where requirement.isAdopted(provider.platform) {
                 #expect(requirement.features.contains(where: provider.supports),
                         "\(provider) adopts \(requirement.name) but registers none of its features")

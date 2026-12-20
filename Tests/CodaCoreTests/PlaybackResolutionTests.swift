@@ -18,40 +18,14 @@ private struct StubSource: AudioSource {
 
 @Suite("Playback resolution")
 struct PlaybackResolutionTests {
-    /// A custom stream that will not play only loses its script, platform and
-    /// tier, a few times; any other source is dropped at once.
-    @Test @MainActor func failedStreamsAreRetriedTheSameWayOnBothPlayers() async throws {
+    @Test @MainActor func failedStreamsAreExcludedUntilReset() async throws {
         let attempts = StreamAttempts()
         let track = try PlatformCatalogStore.decode(Track.self, ["id": 42, "name": "重试"])
-        let pin = CustomSourcePin(sourceID: "s", sourceName: "甲", platform: "tx", token: "flac24bit")
-        attempts.resolved([.custom, .qq])
-        for _ in 0..<StreamAttempts.customRetryLimit {
-            await attempts.streamFailed(.custom, pin: pin, track: track, error: nil)
-            #expect(!attempts.excluded.contains(.custom))
-            attempts.resolved([.custom])
-        }
-        await attempts.streamFailed(.custom, pin: pin, track: track, error: nil)
-        #expect(attempts.excluded.contains(.custom))
-        await attempts.streamFailed(.kugou, pin: nil, track: track, error: nil)
-        #expect(attempts.excluded == [.custom, .qq, .kugou])
+        attempts.resolved([.qq])
+        await attempts.streamFailed(.kugou, track: track, error: nil)
+        #expect(attempts.excluded == [.qq, .kugou])
         attempts.reset()
         #expect(attempts.excluded.isEmpty)
-    }
-
-    /// A flaky refusal asks the same script tier once more, as LX Music does;
-    /// a second one, or an expired address, rules the tier out.
-    @Test @MainActor func aFlakyRefusalIsAskedOnceMore() async throws {
-        let attempts = StreamAttempts()
-        let track = try PlatformCatalogStore.decode(Track.self, ["id": 43, "name": "再问"])
-        let query = AudioSourceQuery(track: track)
-        let pin = CustomSourcePin(sourceID: "flaky", sourceName: "甲", platform: "kw", token: "atmos")
-        let refused = AudioPlayerError.networkError(.badStatus(400))
-        #expect(StreamAttempts.asksAgain(refused))
-        #expect(!StreamAttempts.asksAgain(AudioPlayerError.networkError(.badStatus(403))))
-        await attempts.streamFailed(.custom, pin: pin, track: track, error: refused)
-        #expect(!CustomSourceResults.shared.hasFailedPlaying(query, pin))
-        await attempts.streamFailed(.custom, pin: pin, track: track, error: refused)
-        #expect(CustomSourceResults.shared.hasFailedPlaying(query, pin))
     }
 
     /// A stream the parser cannot read is downloaded whole; a dead server is not.
@@ -79,8 +53,8 @@ struct PlaybackResolutionTests {
         #expect(AudioContainer.sniff(tag + flac) == .flac)
         #expect(AudioContainer.sniff(tag + Data([0xFF, 0xFB, 0x90, 0])) == .mp3)
         #expect(AudioContainer.sniff(Data("{\"code\":403}".utf8)) == nil)
-        #expect(CustomSourceDownload.format(header: flac) == .flac)
-        #expect(CustomSourceDownload.format(header: Data("OggS".utf8)) == .ogg)
+        #expect(NativeAudioDownload.format(header: flac) == .flac)
+        #expect(NativeAudioDownload.format(header: Data("OggS".utf8)) == .ogg)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         try (tag + flac).write(to: file)
@@ -93,7 +67,7 @@ struct PlaybackResolutionTests {
             defer { AudioSourceResolver.enabledPlatforms = saved }
             AudioSourceResolver.enabledPlatforms = { [.qq, .netease] }
             let query = AudioSourceQuery(origin: .netease, title: "歌", artists: ["歌手"], album: "", durationMS: 200_000)
-            let ids = await AudioSourceResolver.platformCandidates(query, excluding: [.custom]).map(\.id)
+            let ids = await AudioSourceResolver.platformCandidates(query, excluding: []).map(\.id)
             // The song's own platform is asked as the official answer, not here.
             #expect(ids == [.qq])
         }
@@ -110,12 +84,13 @@ struct PlaybackResolutionTests {
     @MainActor @Test func platformMissesAreRememberedAndImportedOnesAreNot() async {
         await TestPlatformRegistry.withDefaults {
             let query = Self.query("记忆-\(UUID().uuidString)")
+            let imported = AudioSourceID(rawValue: "imported-test")
             _ = await AudioSourceResolver.attempt(StubSource(id: .netease) { nil }, query: query, quality: .exhigh, timeout: 5)
-            _ = await AudioSourceResolver.attempt(StubSource(id: .custom) { nil }, query: query, quality: .exhigh, timeout: 5)
+            _ = await AudioSourceResolver.attempt(StubSource(id: imported) { nil }, query: query, quality: .exhigh, timeout: 5)
             _ = await AudioSourceResolver.attempt(StubSource(id: .qq) { throw URLError(.timedOut) }, query: query,
                                               quality: .exhigh, timeout: 5)
             #expect(await AudioSourceFailureMemory.shared.reason(.netease, query) != nil)
-            #expect(await AudioSourceFailureMemory.shared.reason(.custom, query) == nil)
+            #expect(await AudioSourceFailureMemory.shared.reason(imported, query) == nil)
             // A transient error is not a miss.
             #expect(await AudioSourceFailureMemory.shared.reason(.qq, query) == nil)
         }
@@ -329,15 +304,16 @@ struct PlaybackResolutionTests {
                                                                            timeout: 5) else { return nil }
             return reason
         }
-        #expect(await reason(StubSource(id: .custom) { throw AudioSourceMiss.noStream("脚本错误") }) == "脚本错误")
-        #expect(await reason(StubSource(id: .custom) { nil }) == AudioSourceMiss.noMatch.localizedDescription)
-        #expect(await reason(StubSource(id: .custom) { throw URLError(.timedOut) })
+        let sourceID = AudioSourceID(rawValue: "stub")
+        #expect(await reason(StubSource(id: sourceID) { throw AudioSourceMiss.noStream("音源错误") }) == "音源错误")
+        #expect(await reason(StubSource(id: sourceID) { nil }) == AudioSourceMiss.noMatch.localizedDescription)
+        #expect(await reason(StubSource(id: sourceID) { throw URLError(.timedOut) })
                 == PlaybackFailure.describe(URLError(.timedOut)))
         guard case .found(let stream) = await AudioSourceResolver.attempt(
-            StubSource(id: .custom) { Self.stream("custom") }, query: query, quality: .exhigh, timeout: 5) else {
+            StubSource(id: sourceID) { Self.stream("stub") }, query: query, quality: .exhigh, timeout: 5) else {
             Issue.record("expected a stream"); return
         }
-        #expect(stream.url.host == "custom")
+        #expect(stream.url.host == "stub")
     }
 
     @Test func theDeadlineHoldsForWorkThatIgnoresCancellation() async {
@@ -367,13 +343,13 @@ struct PlaybackResolutionTests {
         TestPlatformRegistry.withDefaults {
             let failure = PlaybackFailure(reason: "没有可用的音源", sources: [
                 .init(source: .netease, reason: "没有找到同一首歌"),
-                .init(source: .custom, reason: "「甲」请求超时"),
+                .init(source: .qq, reason: "请求超时"),
                 .init(source: .kugou, reason: "没有找到同一首歌"),
             ])
             #expect(failure.lines == [
                 "没有可用的音源",
-                "\(AudioSourceID.custom.displayName)：「甲」请求超时",
                 "\(AudioSourceID.netease.displayName)、\(AudioSourceID.kugou.displayName)：没有找到同一首歌",
+                "\(AudioSourceID.qq.displayName)：请求超时",
             ])
         }
     }

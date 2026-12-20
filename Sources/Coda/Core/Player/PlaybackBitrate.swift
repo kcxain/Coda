@@ -25,7 +25,7 @@ enum PlaybackBitrate {
         }
         var request = URLRequest(url: ContentDecryption.remote(url))
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(EncryptedAudio.userAgent, forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
         // Only the headers are wanted, even from a server that ignores the range.
         bytes.task.cancel()

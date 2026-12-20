@@ -29,6 +29,8 @@ struct MusicProvider: RawRepresentable, Hashable, Codable, Identifiable, Sendabl
     static let kugou = MusicProvider(known: "kugou")
     static let qishui = MusicProvider(known: "qishui")
     static let bodian = MusicProvider(known: "bodian")
+    static let bilibili = MusicProvider(known: "bilibili")
+    static let youtubeMusic = MusicProvider(known: "youtube-music")
 
     /// Platforms Coda's stored data may name from before plugins.
     static let legacy: [MusicProvider] = [.netease, .qq, .kugou, .qishui, .bodian]

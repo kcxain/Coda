@@ -481,8 +481,8 @@ struct PlatformLoginPanel: View {
     @ViewBuilder
     private var content: some View {
         if MusicProvider.allCases.isEmpty {
-            EmptyStateView(icon: "puzzlepiece.extension", title: "尚未安装平台插件",
-                           subtitle: "请先在「设置 → 插件」中安装音乐平台插件后再登录账号")
+            EmptyStateView(icon: "music.note.list", title: "暂无可用音乐平台",
+                           subtitle: "内置平台尚未就绪，请稍后重试")
                 .padding(.vertical, Theme.Spacing.section)
         } else {
             VStack(spacing: Theme.Spacing.section) {

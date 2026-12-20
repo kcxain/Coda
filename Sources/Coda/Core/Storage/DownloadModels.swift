@@ -49,8 +49,6 @@ struct DownloadJob: Codable, Identifiable {
     var errorMessage: String?
     var metadataPending = true
     var retries = 0
-    /// The source the user picked for this song; nil lets every source race.
-    var pin: CustomSourcePin?
     let createdAt: Date
 
     init(track: Track, quality: String, owner: String, allowsMetered: Bool) {

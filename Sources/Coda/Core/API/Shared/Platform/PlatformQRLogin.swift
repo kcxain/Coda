@@ -42,6 +42,10 @@ class PlatformQRLogin: ObservableObject {
     @Published var codeSent = false
     @Published var phone = ""
     @Published var smsCode = ""
+    /// Raw Cookie header pasted for browser-free cookie sign-in (e.g. YouTube Music).
+    @Published var cookieInput = ""
+    /// Optional official website URL opened in the system browser when copying cookies.
+    var cookieHelpURL: URL? { nil }
     /// When another text message may be asked for; nil before the first one.
     @Published var resendDate: Date?
 

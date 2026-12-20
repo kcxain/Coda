@@ -146,25 +146,29 @@ final class PlatformCatalogStore {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
     }
 
+    private enum LegacyPluginKeys {
+        static let artists = "_artists"
+        static let album = "_album"
+        static let liked = "_liked"
+        static let playCount = "_playCount"
+        static let copywriter = "_copywriter"
+        static let creatorName = "_creatorName"
+        static let creatorAvatar = "_creatorAvatar"
+        static let kind = "_kind"
+    }
+
     private func registerOne(_ song: ProviderSong, shouldPersist: Bool) -> (track: Track, changed: Bool) {
         let provider = source(song.source)
         let value = song.platformHandle
         let cloud = song.kugou?.cloud
-        let isCloud = cloud != nil || song.reference.pluginData?[PluginModels.kindKey]?.string == "cloud"
+        let isCloud = cloud != nil || song.reference.pluginData?[LegacyPluginKeys.kind]?.string == "cloud"
         let id = Self.identifier(provider: provider, kind: isCloud ? "cloud" : "song", value: cloud.map { "\($0.ownerID):\($0.fileID):\(value)" } ?? value)
         let names = (artists: [ArtistRef(id: 0, name: song.artists)],
                      album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString ?? ""))
         var changed = false
-        let credits: (artists: [ArtistRef], album: AlbumRef)
-        if let script = provider.platform as? ScriptPlatform {
-            let resolved = script.registerReferencesAndCredits(of: song, names: names)
-            credits = (resolved.artists, resolved.album)
-            changed = resolved.catalogChanged
-        } else {
-            let mapping = provider.platform as? any PlatformSongCatalog
-            mapping?.registerReferences(of: song)
-            credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
-        }
+        let mapping = provider.platform as? any PlatformSongCatalog
+        mapping?.registerReferences(of: song)
+        let credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
         if put(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song), \.songs, id) {
             changed = true
         }
@@ -207,14 +211,14 @@ final class PlatformCatalogStore {
             return (artists, album)
         case .netease, .plugin:
             var (artists, album) = names
-            let data = PluginModels.data(of: song)
-            let credited = (data[PluginModels.artistsKey]?.array ?? []).compactMap { artist -> ArtistRef? in
+            let data = song.reference.pluginData ?? [:]
+            let credited = (data[LegacyPluginKeys.artists]?.array ?? []).compactMap { artist -> ArtistRef? in
                 guard let name = artist["name"]?.string else { return nil }
                 let id = artist["id"]?.string.map { Self.identifier(provider: provider, kind: "artist", value: $0) } ?? 0
                 return ArtistRef(id: id, name: name)
             }
             if !credited.isEmpty { artists = credited }
-            if let id = data[PluginModels.albumKey]?["id"]?.string {
+            if let id = data[LegacyPluginKeys.album]?["id"]?.string {
                 album = AlbumRef(id: Self.identifier(provider: provider, kind: "album", value: id), name: song.album, picUrl: album.picUrl)
             }
             return (artists, album)
@@ -278,7 +282,7 @@ final class PlatformCatalogStore {
         return result
     }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
-        let pluginKind = item.reference.pluginData?[PluginModels.kindKey]?.string
+        let pluginKind = item.reference.pluginData?[LegacyPluginKeys.kind]?.string
         let kind = item.qishui?.radio != nil || item.qq?.isRadio == true || pluginKind == "radio" ? "radio"
             : (chart || pluginKind == "chart" ? "chart" : "playlist")
         let value = item.bodian?.playlistID ?? item.qishui?.playlistID
@@ -295,10 +299,10 @@ final class PlatformCatalogStore {
         }
         if changed { persist() }
         let pluginData = item.reference.pluginData
-        let playCount = pluginData?[PluginModels.playCountKey]?.int.flatMap { $0 > 0 ? $0 : nil } ?? 0
-        let copywriter = pluginData?[PluginModels.copywriterKey]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        let creatorName = pluginData?[PluginModels.creatorNameKey]?.string ?? item.creatorName
-        let creatorAvatar = pluginData?[PluginModels.creatorAvatarKey]?.string
+        let playCount = pluginData?[LegacyPluginKeys.playCount]?.int.flatMap { $0 > 0 ? $0 : nil } ?? 0
+        let copywriter = pluginData?[LegacyPluginKeys.copywriter]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        let creatorName = pluginData?[LegacyPluginKeys.creatorName]?.string ?? item.creatorName
+        let creatorAvatar = pluginData?[LegacyPluginKeys.creatorAvatar]?.string
         let creator: PlaylistCreator?
         if item.isOwned ?? owned, let profile = Self.account(on: source(item.source)) {
             creator = PlaylistCreator(userId: profile.userId, nickname: profile.nickname,
@@ -525,7 +529,7 @@ final class PlatformCatalogStore {
     }
 
     func isFavoritesPlaylist(_ item: ProviderPlaylist) -> Bool {
-        if let data = item.reference.pluginData { return data[PluginModels.likedKey]?.bool == true }
+        if let data = item.reference.pluginData { return data[LegacyPluginKeys.liked]?.bool == true }
         if item.source == .qishui { return item.qishui?.type == 1 }
         if item.source == .qq { return item.id == -201 }
         return ["我喜欢", "我的喜欢", "我喜欢的音乐", "喜欢的音乐"].contains(item.name)

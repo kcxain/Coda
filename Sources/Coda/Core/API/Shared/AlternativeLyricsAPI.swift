@@ -51,12 +51,12 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
         }
     }
 
-    /// Built-in public databases plus every active plugin (`enabled` or `matchOnly`) that provides `lyrics@1`.
+    /// Built-in public databases plus every registered platform that provides lyrics.
     @MainActor
     static var activeProviders: [Self] {
         var seen = Set<Self>([.amll, .lrclib])
         var list: [Self] = [.amll]
-        for provider in PluginManager.shared.lyricProviders {
+        for provider in PlatformRegistry.providers where provider.platform is any PlatformLyrics {
             let source = Self(provider: provider)
             if seen.insert(source).inserted { list.append(source) }
         }
@@ -221,14 +221,15 @@ enum AlternativeLyricsAPI {
         return try await pluginCandidates(track: track, provider: provider, source: source)
     }
 
-    /// Queries an installed plugin (`enabled` or `matchOnly`) for lyrics:
+    /// Queries a registered native platform for lyrics:
     /// direct lookup by song handle when the track belongs to `provider`,
-    /// otherwise cross-platform search + metadata matching + `lyrics@1.getLyrics`.
+    /// otherwise cross-platform search + metadata matching + `PlatformLyrics.lyric(for:)`.
     private static func pluginCandidates(track: Track, provider: MusicProvider, source: LyricsSource) async throws -> [LyricsCandidate] {
         let capabilities = await MainActor.run {
-            (
-                canLyrics: PluginManager.shared.canFetchLyrics(provider: provider),
-                canSearch: PluginManager.shared.canSearchSongs(provider: provider),
+            let platform = provider.platform
+            return (
+                canLyrics: platform is any PlatformLyrics,
+                canSearch: platform is any PlatformSearching,
                 ownSong: track.provider == provider ? PlatformCatalogStore.shared.song(of: track) : nil
             )
         }
@@ -240,10 +241,17 @@ enum AlternativeLyricsAPI {
             ownSong: capabilities.ownSong,
             canSearch: capabilities.canSearch,
             search: { keyword, limit in
-                try await PluginManager.shared.searchSongs(provider: provider, keyword: keyword, limit: limit)
+                guard let searching = await MainActor.run(body: { provider.platform as? any PlatformSearching }) else {
+                    return []
+                }
+                let page = try await searching.search(keyword, kind: .songs, limit: limit, offset: 0)
+                return (page.songs ?? []).compactMap(\.platformSong)
             },
             fetchLyrics: { song in
-                try await PluginManager.shared.lyrics(provider: provider, song: song)
+                guard let lyrics = await MainActor.run(body: { provider.platform as? any PlatformLyrics }) else {
+                    return nil
+                }
+                return try await lyrics.lyric(for: song)
             }
         )
     }

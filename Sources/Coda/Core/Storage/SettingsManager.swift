@@ -113,37 +113,6 @@ enum LyricsAnnotation: String, CaseIterable, Identifiable {
     }
 }
 
-/// Where playback looks for a stream once nothing local plays.
-enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
-    /// The platforms' own interfaces and the custom sources, asked at once.
-    case auto
-    /// Only the platforms' own interfaces.
-    case official
-    /// Only the imported custom sources.
-    case custom
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return String(localized: "自动")
-        case .official: return String(localized: "官方")
-        case .custom: return String(localized: "自定义")
-        }
-    }
-
-    var summary: String {
-        switch self {
-        case .auto: return String(localized: "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。")
-        case .official: return String(localized: "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。")
-        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。")
-        }
-    }
-
-    var usesOfficial: Bool { self != .custom }
-    var usesCustom: Bool { self != .official }
-}
-
 /// One stop on the expected-quality slider. Spatial audio is a separate
 /// switch, since it is a different mix rather than a higher tier.
 enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
@@ -213,8 +182,6 @@ final class SettingsManager: ObservableObject {
         static let quality = "settings.audioQuality"
         static let highestQuality = "settings.alwaysHighestAudioQuality"
         static let preferSpatialAudio = "settings.preferSpatialAudio"
-        static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
-        static let sourceMode = "settings.playbackSourceMode"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
@@ -293,10 +260,6 @@ final class SettingsManager: ObservableObject {
     /// the slider says, and plays the slider's tier when a song has none.
     @Published var preferSpatialAudio: Bool {
         didSet { RunLog.setting("优先空间音频", oldValue, preferSpatialAudio); UserDefaults.standard.set(preferSpatialAudio, forKey: Keys.preferSpatialAudio) }
-    }
-
-    @Published var playbackSourceMode: PlaybackSourceMode {
-        didSet { RunLog.setting("音源模式", oldValue, playbackSourceMode); UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode) }
     }
 
     private var isApplyingLevel = false
@@ -519,8 +482,6 @@ final class SettingsManager: ObservableObject {
             alwaysHighestAudioQuality = true
         }
         preferSpatialAudio = defaults.bool(forKey: Keys.preferSpatialAudio)
-        playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
-        defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         // A size somebody chose stays chosen; the untouched default becomes automatic.

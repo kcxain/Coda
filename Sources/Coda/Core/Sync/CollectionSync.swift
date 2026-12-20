@@ -16,7 +16,9 @@ extension SyncedItem {
     static func digest(of value: some Encodable) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        return Data(SHA256.hash(data: (try? encoder.encode(value)) ?? Data())).hexString
+        return SHA256.hash(data: (try? encoder.encode(value)) ?? Data())
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
 }
 
@@ -261,7 +263,7 @@ final class CollectionSync<Value: SyncedItem> {
             } catch {
                 rejected[id] = entry.revision
                 log.error("Could not apply \(self.domain.rawValue, privacy: .public) item: \(error.localizedDescription, privacy: .public)")
-                RunLog.warning(.sync, "同步的\(domain == .plugins ? "插件" : "账号") \(id.prefix(while: { $0 != ":" })) 未能应用：\(error.localizedDescription)")
+                RunLog.warning(.sync, "同步的账号 \(id.prefix(while: { $0 != ":" })) 未能应用：\(error.localizedDescription)")
             }
         }
         if changed { await source.finish() }

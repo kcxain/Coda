@@ -385,7 +385,6 @@ struct MainWindow: View {
             }
             await account.bootstrap()
         }
-        .modifier(PluginInterfaceHost())
     }
 
     // MARK: - Responsive shell

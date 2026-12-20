@@ -1,11 +1,9 @@
 import Foundation
 import os.log
 
-/// Finds a full-length stream for a track from sources other than its own
-/// platform's: the enabled custom sources (each script on each platform, a
-/// tier at a time, `CustomAudioSource`) and the other enabled platforms' own
-/// interfaces, Qishui among them, all asked at once. The first answer that
-/// serves the expected tier wins (`QualityRace`).
+/// Finds a full-length stream for a track from other enabled native platforms'
+/// own interfaces, all asked at once. The first answer that serves the expected
+/// tier wins (`QualityRace`).
 enum AudioSourceResolver {
     enum Purpose {
         case playback
@@ -60,15 +58,14 @@ enum AudioSourceResolver {
     }
 
     /// The other enabled platforms, asked at once for a track; never the
-    /// track's own platform (asked as the official answer) or the custom
-    /// sources. Prefetch leaves out the platforms that fetch whole files.
+    /// track's own platform (asked as the official answer). Prefetch leaves
+    /// out platforms that fetch whole files.
     static func platformCandidates(_ query: AudioSourceQuery, excluding excluded: Set<AudioSourceID>,
                                    purpose: Purpose = .playback) async -> [any AudioSource] {
         let origin = AudioSourceID(platform: query.origin)
         let enabled = await enabledPlatforms()
         var usable: [any AudioSource] = []
-        let plugins = await MainActor.run { PluginManager.shared.foreignAudioSources }
-        for source in plugins + platformSources where source.id != origin && !excluded.contains(source.id) {
+        for source in platformSources where source.id != origin && !excluded.contains(source.id) {
             if purpose == .prefetch, wholeFileSources.contains(source.id) { continue }
             if let platform = source.id.platform, !enabled.contains(platform) { continue }
             if await source.isAvailable() { usable.append(source) }
@@ -76,50 +73,9 @@ enum AudioSourceResolver {
         return usable
     }
 
-    /// The enabled custom sources alone. An encrypted winner that cannot be
-    /// decrypted is set aside and the next one asked.
-    static func resolve(
-        _ track: Track,
-        quality: AudioQuality,
-        excluding excluded: Set<AudioSourceID> = []
-    ) async -> Resolution {
-        let source = CustomAudioSource()
-        guard !excluded.contains(source.id), await source.isAvailable() else {
-            return Resolution(source: nil, attemptedSources: [])
-        }
-        let query = AudioSourceQuery(track: track)
-        var failures: [Failure] = []
-        for _ in 0...decryptRetryLimit {
-            let stream: AudioSourceStream
-            switch await attempt(source, query: query, quality: quality, timeout: importedTimeout) {
-            case .found(let found): stream = found
-            case .failed(let reason):
-                failures.append(.init(source: source.id, reason: reason))
-                return Resolution(source: nil, attemptedSources: [source.id], failures: failures)
-            }
-            let winner = ResolvedAudioSource(id: source.id, stream: stream)
-            do {
-                // An encrypted file plays from a decrypted copy.
-                return Resolution(source: try await winner.playable(), attemptedSources: [source.id], failures: failures)
-            } catch {
-                let reason = PlaybackFailure.describe(error)
-                failures.append(.init(source: source.id, reason: reason))
-                guard !Task.isCancelled, let pin = winner.pin else { break }
-                // The next lookup skips this script, platform and tier, so
-                // another one plays instead of the song being given up.
-                PlaybackDiagnostics.note("  decrypt failed \(pin.sourceName)/\(pin.platform)/\(pin.token): \(reason)")
-                await CustomSourceResults.shared.markUnplayable(query, pin)
-            }
-        }
-        return Resolution(source: nil, attemptedSources: [source.id], failures: failures)
-    }
-
-    /// One source alone: the custom sources, another platform or Qishui, for
-    /// a switch to that source or a tier change on it.
+    /// One platform source alone, for a switch to that source or a tier change on it.
     static func resolve(_ track: Track, source id: AudioSourceID, quality: AudioQuality) async -> Resolution {
-        if id == .custom { return await resolve(track, quality: quality) }
-        let plugins = await MainActor.run { PluginManager.shared.foreignAudioSources }
-        guard let source = (plugins + platformSources).first(where: { $0.id == id }), await source.isAvailable() else {
+        guard let source = platformSources.first(where: { $0.id == id }), await source.isAvailable() else {
             return Resolution(source: nil, attemptedSources: [])
         }
         switch await attempt(source, query: AudioSourceQuery(track: track), quality: quality, timeout: timeout(for: id)) {
@@ -133,8 +89,7 @@ enum AudioSourceResolver {
     /// The tiers another platform offers for the track, for the source picker.
     /// A platform that refuses this account everything throws `PlaybackRestriction`.
     static func qualityOptions(for track: Track, source id: AudioSourceID) async throws -> [AudioQualityOption] {
-        let plugins = await MainActor.run { PluginManager.shared.foreignAudioSources }
-        guard let source = (plugins + platformSources).first(where: { $0.id == id }) else { return [] }
+        guard let source = platformSources.first(where: { $0.id == id }) else { return [] }
         do {
             return AudioQualityOption.unified(try await source.qualityOptions(AudioSourceQuery(track: track)))
         } catch let restriction as PlaybackRestriction {

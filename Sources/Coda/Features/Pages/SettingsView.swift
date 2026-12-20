@@ -9,8 +9,6 @@ enum SettingsPage: Hashable {
     case shortcuts
     #endif
     case autoMix
-    case customSources
-    case plugins
     case storage
     case sync
     case runLog
@@ -52,11 +50,6 @@ struct SettingsView: View {
             }
 
             Section {
-                SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
-                PluginsSettingsLink()
-            }
-
-            Section {
                 SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
                 SyncSettingsLink()
             }
@@ -85,8 +78,6 @@ struct SettingsPageView: View {
         case .shortcuts: ShortcutSettingsView()
         #endif
         case .autoMix: AutoMixSettingsPage()
-        case .customSources: CustomSourcesSettingsPage()
-        case .plugins: PluginsView()
         case .storage: StorageSettingsPage()
         case .sync: SyncSettingsPage()
         case .runLog: RunLogView()
@@ -133,14 +124,13 @@ private struct AutoMixSettingsLink: View {
     }
 }
 
-/// Flags a sync problem, or plugins waiting for approval, that only the page itself can resolve.
+/// Flags a sync problem that only the page itself can resolve.
 private struct SyncSettingsLink: View {
     @ObservedObject private var sync = SyncService.shared
-    @ObservedObject private var plugins = PluginManager.shared
 
     var body: some View {
         SettingsPageLink(page: .sync, title: "iCloud 同步", systemImage: "icloud") {
-            if sync.errorMessage != nil || (sync.connected && !plugins.pluginsAwaitingApproval.isEmpty) {
+            if sync.errorMessage != nil {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.orange)
                     .accessibilityLabel("需要处理")
@@ -260,21 +250,6 @@ private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
             .settingsPageTitle("AutoMix")
-    }
-}
-
-private struct CustomSourcesSettingsPage: View {
-    @StateObject private var presentation = CustomSourcesPresentation()
-    @StateObject private var fileImporter = FilePicker()
-
-    var body: some View {
-        // Alerts hang off the container, not the Form, so they survive List updates.
-        VStack(spacing: 0) {
-            SettingsPageForm { CustomSourcesSection(presentation: presentation) }
-                .filePickerHost(fileImporter)
-        }
-        .modifier(CustomSourcesPresenter(presentation: presentation))
-        .settingsPageTitle("自定义源管理")
     }
 }
 
