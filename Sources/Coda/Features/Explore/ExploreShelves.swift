@@ -3,7 +3,6 @@ import SwiftUI
 /// The explore page's browse content: every enabled platform's charts, then one
 /// two-row cover shelf per playlist category with all platforms' playlists.
 struct ExploreShelves: View {
-    @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared
 
@@ -106,7 +105,6 @@ private struct ExploreCategoryShelf: View {
 struct ExploreCategoryView: View {
     let title: String
     private var phoneLayout = PhonePageLayout()
-    @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared

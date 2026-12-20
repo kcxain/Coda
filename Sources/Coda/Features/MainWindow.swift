@@ -17,19 +17,13 @@ private final class MainWindowAccountSession: ObservableObject {
 private final class MainWindowSettingsState: ObservableObject {
     static let shared = MainWindowSettingsState()
     @Published private(set) var wideCoverFlowEnabled: Bool
-    @Published private(set) var showDesktopLyrics: Bool
-    @Published private(set) var showMainWindowAmbientBackground: Bool
     @Published private(set) var appearance: AppAppearance
 
     private init() {
         let settings = SettingsManager.shared
         wideCoverFlowEnabled = settings.wideCoverFlowEnabled
-        showDesktopLyrics = settings.showDesktopLyrics
-        showMainWindowAmbientBackground = settings.showMainWindowAmbientBackground
         appearance = settings.appearance
         settings.$wideCoverFlowEnabled.removeDuplicates().assign(to: &$wideCoverFlowEnabled)
-        settings.$showDesktopLyrics.removeDuplicates().assign(to: &$showDesktopLyrics)
-        settings.$showMainWindowAmbientBackground.removeDuplicates().assign(to: &$showMainWindowAmbientBackground)
         settings.$appearance.removeDuplicates().assign(to: &$appearance)
     }
 }
@@ -46,21 +40,6 @@ private struct TabPageSwitch: ViewModifier {
             content.opacity(isShown ? 1 : 0)
         } else {
             content.offset(x: isShown ? 0 : side * width)
-        }
-    }
-}
-
-private struct MainWindowAmbientLayer: View {
-    @ObservedObject var artworkStore: NowPlayingArtworkStore
-    @ObservedObject private var settings = SettingsManager.shared
-
-    var body: some View {
-        if settings.showMainWindowAmbientBackground {
-            MainWindowAmbientBackground(
-                colors: artworkStore.colors,
-                intensity: settings.mainWindowAmbientBackgroundIntensity
-            )
-            .ignoresSafeArea()
         }
     }
 }
@@ -105,8 +84,7 @@ struct MainWindow: View {
 
     #if os(macOS)
     // Reference type stored in @State so artwork/color updates do not invalidate
-    // MainWindow's three-tab navigation hierarchy; only MainWindowAmbientLayer
-    // and NowPlayingView observe it directly.
+    // MainWindow's three-tab navigation hierarchy; only NowPlayingView observes it.
     @State private var artworkStore = NowPlayingArtworkStore()
     @State private var browsingViewportSize: CGSize?
     #else
@@ -208,13 +186,7 @@ struct MainWindow: View {
                 selectedTab = .home
                 pagerTab = .home
             }
-            .onChange(of: windowSettings.showDesktopLyrics) { _ in
-                DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
-            }
             #if os(macOS)
-            .onChange(of: windowSettings.showMainWindowAmbientBackground) { _ in
-                artworkStore.setArtworkNeeded(needsCurrentArtwork)
-            }
             // Warm the cover as soon as a track loads: the now-playing page only
             // slides in smoothly when the artwork is already in memory.
             .onChange(of: playerChrome.hasCurrentTrack) { _ in
@@ -376,7 +348,6 @@ struct MainWindow: View {
             artworkStore.setArtworkNeeded(needsCurrentArtwork)
 #endif
             Task { await PlatformCatalogStore.shared.prepareCatalog() }
-            DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
             await DownloadManager.shared.start()
             if CodaPaths.isOfflineUITest {
                 selectedTab = .library
@@ -515,11 +486,6 @@ struct MainWindow: View {
             #if os(macOS)
             .clipped()
             #endif
-            .overlay {
-                if windowSettings.showMainWindowAmbientBackground {
-                    MainWindowAmbientLayer(artworkStore: artworkStore)
-                }
-            }
 
             Group {
                 if showsCoverFlow, let page = wideCoverFlowPage {
@@ -889,7 +855,7 @@ struct MainWindow: View {
 
     #if os(macOS)
     private var needsCurrentArtwork: Bool {
-        settings.showMainWindowAmbientBackground || player.hasCurrentTrack
+        player.hasCurrentTrack
     }
     #endif
 }
@@ -1060,10 +1026,10 @@ struct MainWindowConfigurator: NSViewRepresentable {
                     width: frameView.bounds.width, height: titlebarHeight
                 )
                 guard titlebar.contains(point) else { return event }
-                // Wide floating chrome (account pill / back on the left; Cover Flow / Settings on the right)
+                // Wide floating chrome (3-platform capsule / back on the left; Cover Flow / Settings on the right)
                 // uses SwiftUI plain buttons, which are not NSControl subclasses. Never hijack double-clicks there.
                 if !self.showsNavigationBar {
-                    if point.x < 260 || point.x > frameView.bounds.width - 140 { return event }
+                    if point.x < 330 || point.x > frameView.bounds.width - 140 { return event }
                 }
                 var hit = frameView.hitTest(point)
                 while let view = hit {

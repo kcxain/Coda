@@ -192,7 +192,6 @@ extension Array where Element == Destination {
 /// Registers all shared navigation destinations on a stack.
 struct DestinationsModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @EnvironmentObject private var account: AccountStore
     #if os(iOS)
     @Environment(\.sceneScrollPage) private var scrollPage
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
@@ -259,7 +258,7 @@ struct DestinationsModifier: ViewModifier {
         case .settings(let page):
             SettingsPageView(page: page)
         case .playlist(let id):
-            PlaylistDetailView(playlistID: id, isLikedList: id == account.likedSongsPlaylist?.id)
+            PlaylistDetailView(playlistID: id, isLikedList: id == AccountStore.shared.likedSongsPlaylist?.id)
         case .radarPlaylist(let id):
             PlaylistDetailView(playlistID: id, recommendationContext: .radar)
         case .album(let id):
@@ -338,22 +337,6 @@ extension View {
     func nativeIPadWideTopClearance() -> some View {
         #if os(iOS)
         modifier(NativeIPadWideTopClearance())
-        #else
-        self
-        #endif
-    }
-
-    @ViewBuilder
-    fileprivate func iPadDestinationBackButton() -> some View {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            safeAreaInset(edge: .top, alignment: .leading, spacing: 12) {
-                IPadDestinationBackButton()
-                    .padding(.leading, 20)
-            }
-        } else {
-            self
-        }
         #else
         self
         #endif
@@ -461,29 +444,6 @@ private struct LegacyIPadContentClearance: ViewModifier {
         } else {
             content
         }
-    }
-}
-
-/// A compact floating control shares the sidebar and player surface on pushed pages.
-private struct IPadDestinationBackButton: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.popDestination) private var popDestination
-
-    var body: some View {
-        Button {
-            if let popDestination { popDestination() }
-            else { dismiss() }
-        } label: {
-            Image(systemName: "chevron.backward")
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .foregroundStyle(Theme.accent)
-        .modifier(IPadFloatingSurface())
-        .accessibilityLabel("返回")
-        .accessibilityIdentifier("iPad.destination.back")
     }
 }
 
@@ -681,36 +641,45 @@ final class PlayerChromeState: ObservableObject {
 /// floating player bar.
 struct PlayerClearanceSpacer: View {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @ObservedObject private var player = PlayerChromeState.shared
 
     var body: some View {
         if compactWindowLayout {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
-        } else if #available(iOS 26.0, *) {
-            // On iOS 26+, the native TabView bottom accessory automatically
-            // expands the content safe area insets; keep only the breathing margin.
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
-        } else {
-            // On iOS < 26, customTabInterface floats above content and requires
-            // explicit bottom clearance.
+            #if os(iOS)
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
+            } else if #available(iOS 26.0, *) {
+                // On iOS 26+, the native TabView bottom accessory automatically
+                // expands the content safe area insets; keep only the breathing margin.
+                Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
+            } else {
+                // On iOS < 26, customTabInterface floats above content and requires
+                // explicit bottom clearance.
+                LegacyPhonePlayerClearanceSpacer()
+            }
+            #else
             Color.clear.frame(
-                height: player.hasCurrentTrack
-                    ? Theme.Layout.FloatingChrome.fullChromeClearance
-                    : Theme.Layout.FloatingChrome.tabBarClearance
+                height: LandscapeChromeBar.clearance + Theme.Layout.scrollBreathingMargin
             )
-        }
-        #else
-        Color.clear.frame(
-            height: LandscapeChromeBar.clearance + Theme.Layout.scrollBreathingMargin
-        )
-        #endif
+            #endif
         }
     }
 }
+
+#if os(iOS)
+private struct LegacyPhonePlayerClearanceSpacer: View {
+    @ObservedObject private var player = PlayerChromeState.shared
+
+    var body: some View {
+        Color.clear.frame(
+            height: player.hasCurrentTrack
+                ? Theme.Layout.FloatingChrome.fullChromeClearance
+                : Theme.Layout.FloatingChrome.tabBarClearance
+        )
+    }
+}
+#endif
 
 #if os(macOS)
 enum DesktopChromeLayout {
@@ -747,30 +716,6 @@ private struct DesktopColumnContent<Content: View>: View {
                     .frame(height: DesktopChromeLayout.topInset)
                     .allowsHitTesting(false)
             }
-    }
-}
-
-struct DesktopFloatingSurface: ViewModifier {
-    func body(content: Content) -> some View {
-        content.modifier(FloatingGlassSurface(
-            shape: RoundedRectangle(cornerRadius: 26, style: .continuous)))
-    }
-}
-
-private struct DesktopDestinationBackButton: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        Button { dismiss() } label: {
-            Image(systemName: "chevron.backward")
-                .font(.body.weight(.semibold))
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .foregroundStyle(Theme.accent)
-        .modifier(DesktopFloatingSurface())
-        .accessibilityLabel("返回")
     }
 }
 #endif

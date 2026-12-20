@@ -646,6 +646,22 @@ protocol PlatformArtistAliases: MusicPlatform {
     func artistAliases(id: Int) async throws -> [String]
 }
 
+/// Platforms that natively track resume positions for long-form audio/video
+/// (e.g. Bilibili's `last_play_time` via `/x/player/wbi/v2` and heartbeat reporting).
+@MainActor
+protocol PlatformPlaybackResume: MusicPlatform {
+    /// Returns the server-recorded resume position in seconds for `trackID`, if available.
+    func remoteResumePosition(for trackID: Int) async -> TimeInterval?
+    /// Reports playback progress to the platform (best-effort, non-throwing).
+    func reportPlaybackProgress(trackID: Int, position: TimeInterval, duration: TimeInterval, finished: Bool) async
+}
+
+/// Platforms that cache resolved playback URLs/CDN hosts and support targeted eviction on HTTP 403/404.
+@MainActor
+protocol PlatformStreamInvalidation: MusicPlatform {
+    func invalidateCachedStream(for trackID: Int) async
+}
+
 extension MusicLibrary {
     static func radarPlaylists() async throws -> [RadarPlaylist] {
         try await capability((any PlatformRadarPlaylists).self).radarPlaylists()
@@ -666,6 +682,45 @@ extension MusicLibrary {
 
     static func artistAliases(id: Int) async throws -> [String] {
         try await capability((any PlatformArtistAliases).self).artistAliases(id: id)
+    }
+
+    static func remoteResumePosition(for trackID: Int) async -> TimeInterval? {
+        if let owner = await MusicProviderContext.shared.route(for: trackID) {
+            return await MusicProviderContext.scope(owner) {
+                guard let resume = current as? any PlatformPlaybackResume else { return nil }
+                return await resume.remoteResumePosition(for: trackID)
+            }
+        }
+        guard let resume = current as? any PlatformPlaybackResume else { return nil }
+        return await resume.remoteResumePosition(for: trackID)
+    }
+
+    static func reportPlaybackProgress(trackID: Int, position: TimeInterval, duration: TimeInterval, finished: Bool) async {
+        if let owner = await MusicProviderContext.shared.route(for: trackID) {
+            await MusicProviderContext.scope(owner) {
+                if let resume = current as? any PlatformPlaybackResume {
+                    await resume.reportPlaybackProgress(trackID: trackID, position: position, duration: duration, finished: finished)
+                }
+            }
+            return
+        }
+        if let resume = current as? any PlatformPlaybackResume {
+            await resume.reportPlaybackProgress(trackID: trackID, position: position, duration: duration, finished: finished)
+        }
+    }
+
+    static func invalidateCachedStream(for trackID: Int) async {
+        if let owner = await MusicProviderContext.shared.route(for: trackID) {
+            await MusicProviderContext.scope(owner) {
+                if let invalidator = current as? any PlatformStreamInvalidation {
+                    await invalidator.invalidateCachedStream(for: trackID)
+                }
+            }
+            return
+        }
+        if let invalidator = current as? any PlatformStreamInvalidation {
+            await invalidator.invalidateCachedStream(for: trackID)
+        }
     }
 }
 

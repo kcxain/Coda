@@ -541,8 +541,13 @@ private struct CoverFlowScrollWheel: NSViewRepresentable {
             monitor = nil
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self, self.isEnabled, !self.isHiddenOrHasHiddenAncestor, event.window === self.window,
-                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                guard let self, self.isEnabled, !self.isHiddenOrHasHiddenAncestor,
+                      let window = self.window, window.isKeyWindow,
+                      event.window === window, window.attachedSheet == nil,
+                      !PlayerService.shared.showNowPlaying,
+                      PlayerService.shared.activePanel == nil else { return event }
+                let localPoint = self.convert(event.locationInWindow, from: nil)
+                guard !self.visibleRect.isEmpty, self.visibleRect.contains(localPoint) else { return event }
                 self.handle(event)
                 return nil
             }

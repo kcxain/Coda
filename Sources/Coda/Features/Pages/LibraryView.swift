@@ -53,6 +53,9 @@ struct LibraryView: View {
                 showSettings = false
                 openDestination(destination)
             })
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 540)
+            #endif
         }
     }
 

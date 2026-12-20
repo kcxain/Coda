@@ -307,7 +307,8 @@ struct AccountValidityBadge: View {
     }
 }
 
-/// An 8 pt status dot that breathes while a check runs.
+/// An 8 pt status dot that breathes while a check runs on iOS, and stays calm
+/// and static on macOS (zero 30 Hz TimelineView timers).
 struct StatusDot: View {
     let color: Color
     var isChecking = false
@@ -316,6 +317,15 @@ struct StatusDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        #if os(macOS)
+        Circle()
+            .fill(color)
+            .frame(width: 8, height: 8)
+            .opacity(isChecking ? 0.55 : 1)
+            .help(help)
+            .accessibilityElement()
+            .accessibilityLabel(accessibilityLabel)
+        #else
         // The timeline is paused unless the dot is breathing.
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isPulsing)) { context in
             Circle()
@@ -329,8 +339,10 @@ struct StatusDot: View {
         .help(help)
         .accessibilityElement()
         .accessibilityLabel(accessibilityLabel)
+        #endif
     }
 
+    #if !os(macOS)
     private var isPulsing: Bool { isChecking && !reduceMotion }
 
     private func opacity(at date: Date) -> Double {
@@ -339,6 +351,7 @@ struct StatusDot: View {
         let phase = (sin(date.timeIntervalSinceReferenceDate * .pi / 0.75) + 1) / 2
         return 0.25 + 0.55 * phase
     }
+    #endif
 }
 
 /// macOS Forms draw Buttons bordered with their own icon metrics; render all account actions through one button style

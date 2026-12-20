@@ -50,7 +50,7 @@ struct PlaylistDetailView: View {
 
     @State private var refreshGate = PanelRefreshGate()
     @StateObject private var model: PlaylistContent
-    @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var networkObserver = DownloadNetworkObserver.shared
     // This page only sends playback commands; individual rows observe playback.
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
@@ -110,7 +110,7 @@ struct PlaylistDetailView: View {
     }
 
     private var isCompact: Bool { phoneLayout.isEnabled }
-    private var isOffline: Bool { downloads.network.isKnown && !downloads.network.connected }
+    private var isOffline: Bool { networkObserver.network.isKnown && !networkObserver.network.connected }
 
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
@@ -134,7 +134,7 @@ struct PlaylistDetailView: View {
     var body: some View {
         ScrollViewReader { proxy in
             onlineContent
-                .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(downloads.network.isKnown):\(downloads.network.connected)") {
+                .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(networkObserver.network.isKnown):\(networkObserver.network.connected)") {
                     await loadPlaylist(force: $0)
                 }
 
@@ -385,11 +385,25 @@ struct PlaylistDetailView: View {
             PlaylistMoreLabel()
         }
         .sheet(isPresented: $showFullDescription) {
-            ScenePreservingScrollView {
-                Text(detail.description ?? "")
-                    .padding(Theme.Spacing.page)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            NavigationStack {
+                ScenePreservingScrollView {
+                    Text(detail.description ?? "")
+                        .padding(Theme.Spacing.page)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .navigationTitle("歌单简介")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showFullDescription = false }
+                    }
+                }
             }
+            #if os(macOS)
+            .frame(minWidth: 420, minHeight: 320)
+            #endif
             #if os(iOS)
             .presentationDetents([.medium, .large])
             #endif

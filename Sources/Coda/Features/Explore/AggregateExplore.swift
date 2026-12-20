@@ -46,7 +46,7 @@ final class ExploreCatalog: ObservableObject {
     static let shared = ExploreCatalog()
     /// Changes when a platform's categories arrive.
     @Published private var revision = 0
-    private let gate = PanelRefreshGate()
+    private var gates: [MusicProvider: PanelRefreshGate] = [:]
 
     /// Guests browse the platform they chose.
     static var providers: [MusicProvider] {
@@ -62,8 +62,10 @@ final class ExploreCatalog: ObservableObject {
     /// Without the answer a platform still takes part in 「推荐歌单」; the next visit asks again.
     func load() async {
         for provider in Self.providers {
-            guard let explore = provider.platform as? any PlatformExplore,
-                  let ticket = gate.begin(key: provider.rawValue, lifetime: 3600) else { continue }
+            guard let explore = provider.platform as? any PlatformExplore else { continue }
+            let gate = gates[provider] ?? PanelRefreshGate()
+            gates[provider] = gate
+            guard let ticket = gate.begin(key: provider.rawValue, lifetime: 3600) else { continue }
             await Task {
                 let changed = await MusicProviderContext.scope(provider) { await explore.refreshExploreShelves() }
                 if changed == true, gate.accepts(ticket) { revision += 1 }
@@ -109,12 +111,24 @@ final class ExploreCategoryModel: ObservableObject {
 
     init(fetch: @escaping Fetch = ExploreCategoryModel.request) { self.fetch = fetch }
 
-    /// A shelf and the page behind its header share what is already loaded.
+    /// A shelf and the page behind its header share what is already loaded,
+    /// capped via LRU to bound retained playlist memory across category browsing.
+    private static let maxCachedModels = 8
     private static var models: [String: ExploreCategoryModel] = [:]
+    private static var modelOrder: [String] = []
     static func shared(_ title: String) -> ExploreCategoryModel {
-        if let model = models[title] { return model }
+        if let model = models[title] {
+            modelOrder.removeAll { $0 == title }
+            modelOrder.append(title)
+            return model
+        }
+        while modelOrder.count >= maxCachedModels {
+            let evicted = modelOrder.removeFirst()
+            models.removeValue(forKey: evicted)
+        }
         let model = ExploreCategoryModel()
         models[title] = model
+        modelOrder.append(title)
         return model
     }
 

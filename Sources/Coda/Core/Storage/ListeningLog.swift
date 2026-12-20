@@ -130,15 +130,21 @@ final class ListeningLog: ObservableObject {
 
     let device: ListeningDevice
     private let directory: URL
+    private let saveDebounce: Duration
     private var own: ListeningLogSnapshot
     private var others: [String: ListeningLogSnapshot] = [:]
     private var pending: [Operation] = []
     private var loading: Task<Void, Never>?
     private var writing: Task<Void, Never>?
+    private var pendingSaveTask: Task<Void, Never>?
+    private var hasUnsavedOwnChanges = false
+    private var pendingPruneUnusedTracks = false
+    private var pendingRemoveOthers = false
 
-    init(directory: URL, device: ListeningDevice) {
+    init(directory: URL, device: ListeningDevice, saveDebounce: Duration = .seconds(10)) {
         self.directory = directory
         self.device = device
+        self.saveDebounce = saveDebounce
         own = ListeningLogSnapshot(device: device, updatedAt: .distantPast, tracks: [], events: [])
     }
 
@@ -165,7 +171,7 @@ final class ListeningLog: ObservableObject {
             pending = []
             publish()
             isLoaded = true
-            if changed { save() }
+            if changed { scheduleSave(pruneUnusedTracks: true) }
         }
         loading = task
         await task.value
@@ -179,7 +185,7 @@ final class ListeningLog: ObservableObject {
             Self.apply(event, track, to: &own)
             own.updatedAt = .now
             publishIncremental(event, track: track)
-            save(pruneUnusedTracks: false)
+            scheduleSave(pruneUnusedTracks: false)
         } else {
             pending.append(.upsert(event, track))
             Task { await load() }
@@ -194,7 +200,7 @@ final class ListeningLog: ObservableObject {
             own.updatedAt = .now
             others = [:]
             publish()
-            save(removingOthers: true)
+            flushPendingSave(removingOthers: true, pruneUnusedTracks: true)
         } else {
             pending = [.clear]
             Task { await load() }
@@ -229,7 +235,36 @@ final class ListeningLog: ObservableObject {
         return snapshot
     }
 
-    func waitForPendingWrites() async { await writing?.value }
+    func waitForPendingWrites() async {
+        flushPendingSave()
+        await writing?.value
+    }
+
+    /// Synchronous commit for app termination so debounced changes are never lost.
+    func flushSynchronously() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard hasUnsavedOwnChanges else { return }
+        hasUnsavedOwnChanges = false
+        let removingOthers = pendingRemoveOthers
+        let pruneUnusedTracks = pendingPruneUnusedTracks
+        pendingRemoveOthers = false
+        pendingPruneUnusedTracks = false
+        if pruneUnusedTracks {
+            let used = Set(own.events.map(\.trackID))
+            own.tracks.removeAll { !used.contains($0.id) }
+        }
+        let snapshot = own
+        let file = ownFile
+        let dir = directory
+        if removingOthers, let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for name in names where name != file.lastPathComponent {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
+        do { Self.write(try snapshot.encoded(), to: file) }
+        catch { Self.log.error("The listening log was not encoded: \(error.localizedDescription, privacy: .public)") }
+    }
 
     // MARK: Storage
 
@@ -313,19 +348,45 @@ final class ListeningLog: ObservableObject {
         return saved
     }
 
-    private func save(removingOthers: Bool = false, pruneUnusedTracks: Bool = true) {
-        if pruneUnusedTracks {
-            // Only songs still listened to are kept with the log.
-            let used = Set(own.events.map(\.trackID))
-            own.tracks.removeAll { !used.contains($0.id) }
+    private func scheduleSave(removingOthers: Bool = false, pruneUnusedTracks: Bool = true) {
+        hasUnsavedOwnChanges = true
+        if removingOthers { pendingRemoveOthers = true }
+        if pruneUnusedTracks { pendingPruneUnusedTracks = true }
+        guard pendingSaveTask == nil else { return }
+        let delay = saveDebounce
+        pendingSaveTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) }
+            catch { return }
+            guard let self else { return }
+            self.pendingSaveTask = nil
+            self.flushPendingSave()
         }
-        let snapshot = own
+    }
+
+    private func flushPendingSave(removingOthers: Bool = false, pruneUnusedTracks: Bool = false) {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        if removingOthers { pendingRemoveOthers = true }
+        if pruneUnusedTracks { pendingPruneUnusedTracks = true }
+        guard hasUnsavedOwnChanges || pendingRemoveOthers else { return }
+        hasUnsavedOwnChanges = false
+        let shouldRemoveOthers = pendingRemoveOthers
+        let shouldPruneUnused = pendingPruneUnusedTracks
+        pendingRemoveOthers = false
+        pendingPruneUnusedTracks = false
+
+        var snapshot = own
         let file = ownFile
         let directory = directory
         let previous = writing
         writing = Task.detached(priority: .utility) {
             await previous?.value
-            if removingOthers, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
+            if shouldPruneUnused {
+                // Prune unused track records off @MainActor before encoding.
+                let used = Set(snapshot.events.map(\.trackID))
+                snapshot.tracks.removeAll { !used.contains($0.id) }
+            }
+            if shouldRemoveOthers, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
                 for name in names where name != file.lastPathComponent {
                     try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
                 }

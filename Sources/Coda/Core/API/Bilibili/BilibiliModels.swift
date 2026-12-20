@@ -14,7 +14,6 @@ enum BilibiliConstants {
     static let grpcPlayViewUnite = "https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite"
 
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
-    static let nativePlayerUserAgent = "Coda/1 CFNetwork Darwin"
 
     static let credentialKeys = [
         "SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "buvid3", "buvid4"
@@ -28,11 +27,8 @@ enum BilibiliConstants {
     static let albumKey = "_album"
     static let likedKey = "_liked"
     static let kindKey = "_kind"
-    static let playCountKey = "_playCount"
-    static let copywriterKey = "_copywriter"
     static let creatorNameKey = "_creatorName"
     static let creatorAvatarKey = "_creatorAvatar"
-    static let descriptionKey = "_description"
 
     static let musicTIDs: Set<Int> = [28, 29, 30, 31, 59, 130, 193, 243, 244, 265, 266, 267]
 }
@@ -155,9 +151,12 @@ enum BilibiliValidators {
         }
     }
 
+    private static let emTagRegex = try! NSRegularExpression(pattern: #"</?em\b[^>]*>"#, options: [.caseInsensitive])
+    private static let controlCharsRegex = try! NSRegularExpression(pattern: #"[\x00-\x1f]+"#)
+
     static func cleanText(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "" }
-        var s = raw.replacingOccurrences(of: #"</?em\b[^>]*>"#, with: "", options: [.regularExpression, .caseInsensitive])
+        var s = emTagRegex.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
         let entities: [(String, String)] = [
             ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
             ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " ")
@@ -165,7 +164,7 @@ enum BilibiliValidators {
         for (entity, replacement) in entities {
             s = s.replacingOccurrences(of: entity, with: replacement)
         }
-        s = s.replacingOccurrences(of: #"[\x00-\x1f]+"#, with: " ", options: .regularExpression)
+        s = controlCharsRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -241,49 +240,96 @@ enum BilibiliTitleParser {
         let anthology: Bool
     }
 
-    private static let versionRules: [(pattern: String, label: String)] = [
-        (#"翻唱|翻[弹彈奏]|翻自|\bcover\b|AI(?:翻|歌手|声线)"#, "翻唱"),
-        (#"现场|現場|演唱[会會]|音[乐樂][会會]|ライブ|\blive\b(?!\s+[a-z])|\blive\s+(?:at|in|from|ver)\b"#, "现场"),
-        (#"混音版|混音重制|\b(?:remix|rmx)\b"#, "Remix"),
-        (#"\bdj\b|慢[摇搖]"#, "DJ"),
-        (#"加速|倍速|sped\s*up|nightcore"#, "加速版"),
-        (#"降速|[减減]速|慢速|slowed"#, "慢速版"),
-        (#"伴奏|纯音乐|純音樂|instrumental|off\s*vocal|\b(?:inst|karaoke)\b|オフボーカル"#, "伴奏"),
-        (#"[钢鋼]琴版|piano ver"#, "钢琴版"),
-        (#"吉他版|guitar ver"#, "吉他版"),
-        (#"不插[电電]|acoustic|unplugged"#, "不插电"),
-        (#"交[响響]版|orchestral? ver"#, "交响版"),
-        (#"女[声聲生]版"#, "女声版"),
-        (#"男[声聲生]版"#, "男声版"),
-        (#"(?:合|对|對)唱版|\bduet\b"#, "合唱版"),
-        (#"[粤粵][语語]版"#, "粤语版"),
-        (#"(?:[国國][语語]|普通[话話])版"#, "国语版"),
-        (#"日[文语語]版|japanese ver"#, "日语版"),
-        (#"英[文语語]版|english ver"#, "英文版"),
-        (#"[韩韓][文语語]版|korean ver"#, "韩语版"),
-        (#"\bdemo\b|小[样樣]"#, "Demo"),
-        (#"加[长長]版|\bextended\b"#, "加长版"),
-        (#"剪[辑輯]版|radio edit"#, "剪辑版"),
-        (#"片段|short ver|tv\s*(?:size|版)"#, "片段"),
-        (#"串[烧燒]|歌[单單]|合集|[连連]播|首精[选選]|\d+\s*首|medley"#, "合集"),
-        (#"\bMV\b|音乐录影带"#, "MV")
-    ]
-
-    private static let noisePattern = #"官方|高清|超清|无损|音质|纯享|修复|重制|重置|动态|歌[词詞]|字幕|珍藏|Hi[- ]?Res|\b[248]K\b|\d{3,4}p|\b(?:MV|HD|UHD|FLAC|lyrics?|visualizer|official|remastered)\b"#
-    private static let promotionPattern = #"的(?:歌|经|成|新|神|一|翻)|推荐|好听|精选|经典|首发|最爱|终于|神曲|歌曲|版本|收录|发行|一响|分享|听完|闭眼|来听|播放|循环|\d+年|入耳|治愈|一首|一曲|完整版|原版|前奏|高能|热歌"#
-    private static let nonVocalPattern = #"原唱|翻唱|演唱|主题曲|片[头尾]曲|插曲|原声|群星|华语|欧美|^UP主|作词|作曲|编曲|填词|混音|出品|投稿|背景音乐|^BGM$|^歌手$"#
-    private static let categoryPattern = #"古风|国风|流行|民谣|摇滚|纯音|怀旧|金曲|高音|搬运|自制|音频|单曲|试听|音乐|双语|中字|翻制|剪辑|翻译|动态|翻录|^(?:OST|BGM|OP|ED|MAD|AMV|PV|P\d+|BV\w+|[A-Z]{1,3}区)$"#
-    private static let commentaryPattern = #"reaction|翻唱挑战赛|乐评|教学|教程|解析|解说|教你|扒谱|乐理|赏析|看完|盘点"#
-    private static let collectionPattern = #"[《「][^》」]+[》」]\s*[+×、&和与]\s*[《「]|《[^》]+[+×][^》]+》|混剪|串联|一小时|小时循环"#
-
-    private static func matches(_ pattern: String, in text: String, caseInsensitive: Bool = true) -> Bool {
-        let options: NSString.CompareOptions = caseInsensitive ? [.regularExpression, .caseInsensitive] : [.regularExpression]
-        return text.range(of: pattern, options: options) != nil
+    private static func makeRegex(_ pattern: String, options: NSRegularExpression.Options = [.caseInsensitive]) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: options)
     }
 
-    private static func firstCapture(_ pattern: String, in text: String, group: Int = 1, caseInsensitive: Bool = true) -> String? {
-        let opts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive, .anchorsMatchLines] : [.anchorsMatchLines]
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: opts) else { return nil }
+    private static let versionRules: [(regex: NSRegularExpression, label: String)] = [
+        (makeRegex(#"翻唱|翻[弹彈奏]|翻自|\bcover\b|AI(?:翻|歌手|声线)"#), "翻唱"),
+        (makeRegex(#"现场|現場|演唱[会會]|音[乐樂][会會]|ライブ|\blive\b(?!\s+[a-z])|\blive\s+(?:at|in|from|ver)\b"#), "现场"),
+        (makeRegex(#"混音版|混音重制|\b(?:remix|rmx)\b"#), "Remix"),
+        (makeRegex(#"\bdj\b|慢[摇搖]"#), "DJ"),
+        (makeRegex(#"加速|倍速|sped\s*up|nightcore"#), "加速版"),
+        (makeRegex(#"降速|[减減]速|慢速|slowed"#), "慢速版"),
+        (makeRegex(#"伴奏|纯音乐|純音樂|instrumental|off\s*vocal|\b(?:inst|karaoke)\b|オフボーカル"#), "伴奏"),
+        (makeRegex(#"[钢鋼]琴版|piano ver"#), "钢琴版"),
+        (makeRegex(#"吉他版|guitar ver"#), "吉他版"),
+        (makeRegex(#"不插[电電]|acoustic|unplugged"#), "不插电"),
+        (makeRegex(#"交[响響]版|orchestral? ver"#), "交响版"),
+        (makeRegex(#"女[声聲生]版"#), "女声版"),
+        (makeRegex(#"男[声聲生]版"#), "男声版"),
+        (makeRegex(#"(?:合|对|對)唱版|\bduet\b"#), "合唱版"),
+        (makeRegex(#"[粤粵][语語]版"#), "粤语版"),
+        (makeRegex(#"(?:[国國][语語]|普通[话話])版"#), "国语版"),
+        (makeRegex(#"日[文语語]版|japanese ver"#), "日语版"),
+        (makeRegex(#"英[文语語]版|english ver"#), "英文版"),
+        (makeRegex(#"[韩韓][文语語]版|korean ver"#), "韩语版"),
+        (makeRegex(#"\bdemo\b|小[样樣]"#), "Demo"),
+        (makeRegex(#"加[长長]版|\bextended\b"#), "加长版"),
+        (makeRegex(#"剪[辑輯]版|radio edit"#), "剪辑版"),
+        (makeRegex(#"片段|short ver|tv\s*(?:size|版)"#), "片段"),
+        (makeRegex(#"串[烧燒]|歌[单單]|合集|[连連]播|首精[选選]|\d+\s*首|medley"#), "合集"),
+        (makeRegex(#"\bMV\b|音乐录影带"#), "MV")
+    ]
+
+    private static let noiseRegex = makeRegex(#"官方|高清|超清|无损|音质|纯享|修复|重制|重置|动态|歌[词詞]|字幕|珍藏|Hi[- ]?Res|\b[248]K\b|\d{3,4}p|\b(?:MV|HD|UHD|FLAC|lyrics?|visualizer|official|remastered)\b"#)
+    private static let promotionRegex = makeRegex(#"的(?:歌|经|成|新|神|一|翻)|推荐|好听|精选|经典|首发|最爱|终于|神曲|歌曲|版本|收录|发行|一响|分享|听完|闭眼|来听|播放|循环|\d+年|入耳|治愈|一首|一曲|完整版|原版|前奏|高能|热歌"#)
+    private static let nonVocalRegex = makeRegex(#"原唱|翻唱|演唱|主题曲|片[头尾]曲|插曲|原声|群星|华语|欧美|^UP主|作词|作曲|编曲|填词|混音|出品|投稿|背景音乐|^BGM$|^歌手$"#)
+    private static let categoryRegex = makeRegex(#"古风|国风|流行|民谣|摇滚|纯音|怀旧|金曲|高音|搬运|自制|音频|单曲|试听|音乐|双语|中字|翻制|剪辑|翻译|动态|翻录|^(?:OST|BGM|OP|ED|MAD|AMV|PV|P\d+|BV\w+|[A-Z]{1,3}区)$"#)
+    private static let commentaryRegex = makeRegex(#"reaction|翻唱挑战赛|乐评|教学|教程|解析|解说|教你|扒谱|乐理|赏析|看完|盘点"#)
+    private static let collectionRegex = makeRegex(#"[《「][^》」]+[》」]\s*[+×、&和与]\s*[《「]|《[^》]+[+×][^》]+》|混剪|串联|一小时|小时循环"#)
+
+    private static let creditSpaceRegex = makeRegex(#"[ \u3000]+"#, options: [])
+    private static let performerSepRegex = makeRegex(#"[、，＆]|\s+(?:[/&]|feat\.?|ft\.?|featuring)\s+"#)
+    private static let cjkRegex = makeRegex(#"[\u3400-\u9fff]"#, options: [])
+    private static let cjkSepRegex = makeRegex(#"\s*[/&]\s*"#, options: [])
+    private static let bracketStripRegex = makeRegex(#"【[^【】]+】|\[[^\[\]]+\]"#, options: [])
+    private static let parenRegex = makeRegex(#"[（(]([^()（）]+)[）)]"#, options: [])
+    private static let mvTailRegex = makeRegex(#"\s+(?:官方)?(?:MV\b|动态歌词|歌词版|Hi[- ]?Res|无损音质|超清修复|\d{3,4}P修复|[248]K修复|官方音频|official\s+(?:music\s+)?(?:video|audio|lyrics?)\b|lyrics?\s+video\b).*$"#)
+    private static let creditTailRegex = makeRegex(#"\s+(?:翻唱者?|演唱者?|主唱|歌手|artist|vocals?)\s*[:：].*$"#)
+    private static let coverTailRegex = makeRegex(#"\s+(?:cover\s+by|翻唱自)\s+.*$"#)
+    private static let pipeTailRegex = makeRegex(#"[丨|｜].*$|\s*“[^”]*”\s*$"#, options: [])
+    private static let variantTailRegex = makeRegex(#"\s+(?:live(?:\s+(?:at|in|from)\b.*)?|remix|翻唱版|现场版|伴奏版|加速版|慢速版|纯享版|高清|无损|[248]K|HD)\s*$"#)
+    private static let edgePunctRegex = makeRegex(#"^[-–—－:：\s]+|[-–—－:：\s]+$"#, options: [])
+    private static let multiSpaceRegex = makeRegex(#"\s+"#, options: [])
+    private static let performerPrefixRegex = makeRegex(#"^(?:歌手|演唱|主唱|翻唱|vocals?|artist)\s*[:：]\s*"#)
+    private static let performerRejectRegex = makeRegex(#"[【】《》「」！？!?,。：:“”~]|^\d+$"#, options: [])
+    private static let longCJKRegex = makeRegex(#"^[\u3400-\u9fff\s]{10,}$"#, options: [])
+    private static let quoteAngleRegex = makeRegex(#"《([^《》]{1,100})》"#, options: [])
+    private static let quoteCornerRegex = makeRegex(#"「([^「」]{1,100})」"#, options: [])
+    private static let quoteBeforeExcludeRegex = makeRegex(#"(?:专辑|电影|影视剧|电视剧|动画|游戏|改编自|原曲)\s*$"#)
+    private static let quoteAfterExcludeRegex = makeRegex(#"^\s*(?:主题曲|片[头尾]曲|插曲|OST\b|[OE]P\d*\b)"#)
+    private static let spacedDashRegex = makeRegex(#"\s[-–—－]\s"#, options: [])
+    private static let bracketArtistRegex = makeRegex(#"(?:【([^【】]+)】|\[([^\[\]]+)\])\s*$"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let bracketArtistExcludeRegex = makeRegex(#"原[创創]|安利|首播"#)
+    private static let partNameRegex = makeRegex(#"^(?:P\s*\d{1,4}\s*[-.．、:：\s]+|\d{1,3}\s*[.．、](?!\d)\s*|(\d{1,3})\s+)"#)
+    private static let parentArtistRegex = makeRegex(#"^(.{1,32}?)(?:的)?\s*(?:经典|热门|无损|精选)?\s*(?:歌曲|金曲|单曲|MV|演唱会|现场|音乐|\d+\s*首)\s*(?:精选|合[集辑]|大全|全集|\d+\s*首)"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let coverMetaRegex = makeRegex(#"^(?:翻唱者?|cover\s+by)[ \t]*[:：][ \t]*([^\n。【】《》]+)"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let coverByRegex = makeRegex(#"\bcover\s+by\b\s*[:：]?\s*([^，,。|【】()（）《》]+)"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let bracketCoverRegex = makeRegex(#"【([^【】]{1,16})翻唱】"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let sharedParentExcludeRegex = makeRegex(#"(?:含|收录|原版|原唱|[+、/]|各[种種]版本|多版本|不同版本)"#)
+    private static let sharedTitleExcludeRegex = makeRegex(#"(?:原版|原唱|录音室版)"#)
+    private static let workTypeCoverRegex = makeRegex(#"^作品类型\s*[:：]\s*原曲翻唱"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let explicitVocalRegex = makeRegex(#"(?:^|[》」【\[])(?:演唱者?|翻唱者?|主唱|vocals?)[ \t]*[:：][ \t]*([^\n。\[\]【】《》]+)"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let explicitSingerRegex = makeRegex(#"(?:^|[》」【\[])(?:歌手|artist|singer)[ \t]*[:：][ \t]*([^\n。\[\]【】《》]+)"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let originalRegex = makeRegex(#"【([^【】]{1,16}?)(?:原创|原創)(?:曲|歌曲)?】"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let trailingCornerRegex = makeRegex(#"「[^」]+」.*$"#, options: [])
+    private static let aiTitleRegex = makeRegex(#"\bAI\b|AI翻唱|AI歌手|AI声线"#)
+    private static let aiParentRegex = makeRegex(#"AI翻唱|AI歌手|AI声线"#)
+    private static let spacedPairRegex = makeRegex(#"^(.{1,64}?)\s+[-–—－]\s+(.{1,100})$"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let tightPairRegex = makeRegex(#"^(.{1,64}?)[-–—－](.{1,100})$"#, options: [.caseInsensitive, .anchorsMatchLines])
+
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
+    }
+
+    private static func firstCapture(_ regex: NSRegularExpression, in text: String, group: Int = 1) -> String? {
         let ns = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
               group < match.numberOfRanges else { return nil }
@@ -293,25 +339,21 @@ enum BilibiliTitleParser {
     }
 
     private static func isVariant(_ text: String) -> Bool {
-        versionRules.contains { matches($0.pattern, in: text) }
+        versionRules.contains { matches($0.regex, in: text) }
     }
 
     static func creditKey(name: String, singer: String) -> String {
-        "\(name)\t\(singer)".lowercased()
-            .replacingOccurrences(of: #"[ \u{3000}]+"#, with: " ", options: .regularExpression)
+        replace(creditSpaceRegex, in: "\(name)\t\(singer)".lowercased(), with: " ")
     }
 
     static func performers(_ text: String) -> [String] {
         guard !text.isEmpty else { return [] }
-        let split1 = text.replacingOccurrences(
-            of: #"[、，＆]|\s+(?:[/&]|feat\.?|ft\.?|featuring)\s+"#,
-            with: "\u{001F}",
-            options: [.regularExpression, .caseInsensitive]
-        ).split(separator: "\u{001F}").map(String.init)
+        let split1 = replace(performerSepRegex, in: text, with: "\u{001F}")
+            .split(separator: "\u{001F}").map(String.init)
         var result: [String] = []
         for part in split1 {
-            if matches(#"[\u{3400}-\u{9fff}]"#, in: part, caseInsensitive: false) {
-                let sub = part.replacingOccurrences(of: #"\s*[/&]\s*"#, with: "\u{001F}", options: .regularExpression)
+            if matches(cjkRegex, in: part) {
+                let sub = replace(cjkSepRegex, in: part, with: "\u{001F}")
                     .split(separator: "\u{001F}")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -325,74 +367,56 @@ enum BilibiliTitleParser {
     }
 
     private static func clean(_ raw: String) -> String {
-        var s = raw.replacingOccurrences(of: #"【[^【】]+】|\[[^\[\]]+\]"#, with: " ", options: .regularExpression)
+        var s = replace(bracketStripRegex, in: raw, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let regex = try? NSRegularExpression(pattern: #"[（(]([^()（）]+)[）)]"#) {
-            let ns = s as NSString
-            let allMatches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
-            for m in allMatches.reversed() {
-                let note = ns.substring(with: m.range(at: 1))
-                if matches(noisePattern, in: note) || isVariant(note) {
-                    if let r = Range(m.range, in: s) { s.replaceSubrange(r, with: " ") }
-                }
+        let ns = s as NSString
+        let allMatches = parenRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        for m in allMatches.reversed() {
+            let note = ns.substring(with: m.range(at: 1))
+            if matches(noiseRegex, in: note) || isVariant(note) {
+                if let r = Range(m.range, in: s) { s.replaceSubrange(r, with: " ") }
             }
         }
-        s = s.replacingOccurrences(
-            of: #"\s+(?:官方)?(?:MV\b|动态歌词|歌词版|Hi[- ]?Res|无损音质|超清修复|\d{3,4}P修复|[248]K修复|官方音频|official\s+(?:music\s+)?(?:video|audio|lyrics?)\b|lyrics?\s+video\b).*$"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        )
-        s = s.replacingOccurrences(
-            of: #"\s+(?:翻唱者?|演唱者?|主唱|歌手|artist|vocals?)\s*[:：].*$"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        )
-        s = s.replacingOccurrences(
-            of: #"\s+(?:cover\s+by|翻唱自)\s+.*$"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        )
-        s = s.replacingOccurrences(of: #"[丨|｜].*$|\s*“[^”]*”\s*$"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(
-            of: #"\s+(?:live(?:\s+(?:at|in|from)\b.*)?|remix|翻唱版|现场版|伴奏版|加速版|慢速版|纯享版|高清|无损|[248]K|HD)\s*$"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        )
-        s = s.replacingOccurrences(of: #"^[-–—－:：\s]+|[-–—－:：\s]+$"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        s = replace(mvTailRegex, in: s, with: "")
+        s = replace(creditTailRegex, in: s, with: "")
+        s = replace(coverTailRegex, in: s, with: "")
+        s = replace(pipeTailRegex, in: s, with: "")
+        s = replace(variantTailRegex, in: s, with: "")
+        s = replace(edgePunctRegex, in: s, with: "")
+        s = replace(multiSpaceRegex, in: s, with: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func performer(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "" }
-        let who = clean(raw).replacingOccurrences(
-            of: #"^(?:歌手|演唱|主唱|翻唱|vocals?|artist)\s*[:：]\s*"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        )
+        let who = replace(performerPrefixRegex, in: clean(raw), with: "")
         guard !who.isEmpty, who.count <= 64,
-              !matches(#"[【】《》「」！？!?,。：:“”~]|^\d+$"#, in: who),
-              !matches(promotionPattern, in: who),
-              !matches(nonVocalPattern, in: who),
-              !matches(noisePattern, in: who),
-              !matches(commentaryPattern, in: who),
+              !matches(performerRejectRegex, in: who),
+              !matches(promotionRegex, in: who),
+              !matches(nonVocalRegex, in: who),
+              !matches(noiseRegex, in: who),
+              !matches(commentaryRegex, in: who),
               !isVariant(who) else { return "" }
         let names = performers(who)
         guard !names.isEmpty, names.count <= 6,
-              !names.contains(where: { matches(#"^[\u{3400}-\u{9fff}\s]{10,}$"#, in: $0, caseInsensitive: false) })
+              !names.contains(where: { matches(longCJKRegex, in: $0) })
         else { return "" }
         return who
     }
 
     private static func songQuote(_ title: String) -> (before: String, after: String, name: String)? {
-        let pattern = title.contains("《") ? #"《([^《》]{1,100})》"# : #"「([^「」]{1,100})」"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let regex = title.contains("《") ? quoteAngleRegex : quoteCornerRegex
         let ns = title as NSString
         for match in regex.matches(in: title, range: NSRange(location: 0, length: ns.length)) {
             let before = ns.substring(to: match.range.location)
             let after = ns.substring(from: match.range.location + match.range.length)
             let name = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if matches(#"(?:专辑|电影|影视剧|电视剧|动画|游戏|改编自|原曲)\s*$"#, in: before)
-                || matches(#"^\s*(?:主题曲|片[头尾]曲|插曲|OST\b|[OE]P\d*\b)"#, in: after) {
+            if matches(quoteBeforeExcludeRegex, in: before)
+                || matches(quoteAfterExcludeRegex, in: after) {
                 continue
             }
             if ns.substring(with: match.range).hasPrefix("「"),
-               matches(#"\s[-–—－]\s"#, in: before.trimmingCharacters(in: .whitespacesAndNewlines)) {
+               matches(spacedDashRegex, in: before.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 continue
             }
             return (before, after, name)
@@ -401,29 +425,27 @@ enum BilibiliTitleParser {
     }
 
     private static func bracketArtist(_ before: String) -> String {
-        let name = firstCapture(#"(?:【([^【】]+)】|\[([^\[\]]+)\])\s*$"#, in: before, group: 1)
-            ?? firstCapture(#"(?:【([^【】]+)】|\[([^\[\]]+)\])\s*$"#, in: before, group: 2)
+        let name = firstCapture(bracketArtistRegex, in: before, group: 1)
+            ?? firstCapture(bracketArtistRegex, in: before, group: 2)
         guard let name, !name.isEmpty,
-              !matches(categoryPattern, in: name),
-              !matches(#"原[创創]|安利|首播"#, in: name) else { return "" }
+              !matches(categoryRegex, in: name),
+              !matches(bracketArtistExcludeRegex, in: name) else { return "" }
         return performer(name)
     }
 
     private static func partName(_ raw: String, page: Int?) -> String {
-        if let regex = try? NSRegularExpression(pattern: #"^(?:P\s*\d{1,4}\s*[-.．、:：\s]+|\d{1,3}\s*[.．、](?!\d)\s*|(\d{1,3})\s+)"#, options: .caseInsensitive) {
-            let ns = raw as NSString
-            if let match = regex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) {
-                let numRange = match.range(at: 1)
-                let shouldDrop: Bool
-                if numRange.location != NSNotFound {
-                    shouldDrop = Int(ns.substring(with: numRange)) == page
-                } else {
-                    shouldDrop = true
-                }
-                if shouldDrop {
-                    let stripped = ns.substring(from: match.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !stripped.isEmpty { return stripped }
-                }
+        let ns = raw as NSString
+        if let match = partNameRegex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) {
+            let numRange = match.range(at: 1)
+            let shouldDrop: Bool
+            if numRange.location != NSNotFound {
+                shouldDrop = Int(ns.substring(with: numRange)) == page
+            } else {
+                shouldDrop = true
+            }
+            if shouldDrop {
+                let stripped = ns.substring(from: match.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty { return stripped }
             }
         }
         return raw
@@ -431,8 +453,8 @@ enum BilibiliTitleParser {
 
     private static func parentArtist(_ parent: String) -> String {
         let cleaned = clean(parent)
-        if let who = firstCapture(#"^(.{1,32}?)(?:的)?\s*(?:经典|热门|无损|精选)?\s*(?:歌曲|金曲|单曲|MV|演唱会|现场|音乐|\d+\s*首)\s*(?:精选|合[集辑]|大全|全集|\d+\s*首)"#, in: cleaned),
-           !matches(categoryPattern, in: who) {
+        if let who = firstCapture(parentArtistRegex, in: cleaned),
+           !matches(categoryRegex, in: who) {
             return performer(who)
         }
         return ""
@@ -456,9 +478,9 @@ enum BilibiliTitleParser {
         let metadata = (multi ? title : "\(title)\n\(String(desc.prefix(1600)))")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let cover = firstCapture(#"^(?:翻唱者?|cover\s+by)[ \t]*[:：][ \t]*([^\n。【】《》]+)"#, in: metadata)
-        let coverBy = firstCapture(#"\bcover\s+by\b\s*[:：]?\s*([^，,。|【】()（）《》]+)"#, in: title)
-            ?? firstCapture(#"【([^【】]{1,16})翻唱】"#, in: title)
+        let cover = firstCapture(coverMetaRegex, in: metadata)
+        let coverBy = firstCapture(coverByRegex, in: title)
+            ?? firstCapture(bracketCoverRegex, in: title)
         let quoted = songQuote(title)
         let context: String
         if let quoted {
@@ -467,26 +489,26 @@ enum BilibiliTitleParser {
             context = title
         }
         let shared = multi
-            && !matches(#"(?:含|收录|原版|原唱|[+、/]|各[种種]版本|多版本|不同版本)"#, in: parent)
-            && !matches(#"(?:原版|原唱|录音室版)"#, in: title)
+            && !matches(sharedParentExcludeRegex, in: parent)
+            && !matches(sharedTitleExcludeRegex, in: title)
             && !isVariant(context)
 
         var tags: [String] = []
-        for (pattern, label) in versionRules {
-            let hit = matches(pattern, in: context)
-                || (label == "翻唱" && (isStaffCover || cover != nil || matches(#"^作品类型\s*[:：]\s*原曲翻唱"#, in: metadata)))
-                || (shared && label != "合集" && matches(pattern, in: parent))
+        for (regex, label) in versionRules {
+            let hit = matches(regex, in: context)
+                || (label == "翻唱" && (isStaffCover || cover != nil || matches(workTypeCoverRegex, in: metadata)))
+                || (shared && label != "合集" && matches(regex, in: parent))
             if hit { tags.append(label) }
         }
-        let anthology = tags.contains("合集") || duration > 1200 || matches(collectionPattern, in: title)
-        if anthology || matches(commentaryPattern, in: title) {
+        let anthology = tags.contains("合集") || duration > 1200 || matches(collectionRegex, in: title)
+        if anthology || matches(commentaryRegex, in: title) {
             return CreditResult(name: title, singer: "", tags: tags, anthology: anthology)
         }
 
         let isCover = tags.contains("翻唱")
-        let explicit = firstCapture(#"(?:^|[》」【\[])(?:演唱者?|翻唱者?|主唱|vocals?)[ \t]*[:：][ \t]*([^\n。\[\]【】《》]+)"#, in: metadata)
-            ?? (!isCover ? firstCapture(#"(?:^|[》」【\[])(?:歌手|artist|singer)[ \t]*[:：][ \t]*([^\n。\[\]【】《》]+)"#, in: metadata) : nil)
-        let original = firstCapture(#"【([^【】]{1,16}?)(?:原创|原創)(?:曲|歌曲)?】"#, in: title)
+        let explicit = firstCapture(explicitVocalRegex, in: metadata)
+            ?? (!isCover ? firstCapture(explicitSingerRegex, in: metadata) : nil)
+        let original = firstCapture(originalRegex, in: title)
         var singer = [cover, coverBy, vocals.isEmpty ? nil : vocals, explicit, !isCover ? original : nil]
             .compactMap { performer($0) }
             .first(where: { !$0.isEmpty }) ?? ""
@@ -501,14 +523,14 @@ enum BilibiliTitleParser {
                 let before = clean(quoted.before)
                 let after = clean(quoted.after.components(separatedBy: CharacterSet(charactersIn: "丨|｜【“「")).first ?? "")
                 let candidates = [
-                    (!matches(categoryPattern, in: before) ? performer(before) : ""),
+                    (!matches(categoryRegex, in: before) ? performer(before) : ""),
                     bracketArtist(quoted.before),
-                    (!matches(categoryPattern, in: after) ? performer(after) : "")
+                    (!matches(categoryRegex, in: after) ? performer(after) : "")
                 ]
                 singer = candidates.first(where: { !$0.isEmpty }) ?? ""
             }
         } else {
-            name = name.replacingOccurrences(of: #"「[^」]+」.*$"#, with: "", options: .regularExpression)
+            name = replace(trailingCornerRegex, in: name, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if let pair = splitPair(name: name, singer: singer, parent: multi ? parent : "", known: known),
                (!pair.singer.isEmpty) && (!isCover || !singer.isEmpty) {
@@ -520,8 +542,8 @@ enum BilibiliTitleParser {
         if singer.isEmpty && !isCover && multi {
             singer = parentArtist(parent)
         }
-        if matches(#"\bAI\b|AI翻唱|AI歌手|AI声线"#, in: title)
-            || (multi && matches(#"AI翻唱|AI歌手|AI声线"#, in: parent)) {
+        if matches(aiTitleRegex, in: title)
+            || (multi && matches(aiParentRegex, in: parent)) {
             singer = ""
         }
         if name.isEmpty { name = title }
@@ -533,13 +555,14 @@ enum BilibiliTitleParser {
     }
 
     private static func splitPair(name: String, singer: String, parent: String, known: Set<String>) -> (name: String, singer: String)? {
-        let spacedPattern = #"^(.{1,64}?)\s+[-–—－]\s+(.{1,100})$"#
-        let tightPattern = #"^(.{1,64}?)[-–—－](.{1,100})$"#
-        let isSpaced = matches(spacedPattern, in: name)
-        let pattern = isSpaced ? spacedPattern : tightPattern
-        guard let left = firstCapture(pattern, in: name, group: 1)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let right = firstCapture(pattern, in: name, group: 2)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !left.isEmpty, !right.isEmpty else { return nil }
+        let isSpaced = matches(spacedPairRegex, in: name)
+        let regex = isSpaced ? spacedPairRegex : tightPairRegex
+        let ns = name as NSString
+        guard let match = regex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 3 else { return nil }
+        let left = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !left.isEmpty, !right.isEmpty else { return nil }
         let firstWord = right.split(separator: " ").first.map(String.init) ?? right
         let inParent: (String) -> Bool = { $0.count > 1 && parent.contains($0) }
         let reverse = !singer.isEmpty ? singer == right :
@@ -561,8 +584,32 @@ enum BilibiliTitleParser {
 // MARK: - Model Converters
 
 enum BilibiliModels {
+    private static let staffRoleRegex = try! NSRegularExpression(pattern: #"^(?:演唱|主唱|歌手|翻唱|vocals?)$"#, options: [.caseInsensitive])
+    private static let lrcOffsetRegex = try! NSRegularExpression(pattern: #"^\s*\[offset:\s*([+-]?\d+)\s*\]"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let lrcLineRegex = try! NSRegularExpression(pattern: #"^\s*((?:\[\d{1,3}:[0-5]\d(?:[.:]\d{1,3})?\]\s*)+)(.*)$"#)
+    private static let lrcStampRegex = try! NSRegularExpression(pattern: #"\[(\d+):(\d+)(?:[.:](\d+))?\]"#)
+
     static func objectList(_ value: JSONValue?) -> [JSONValue] {
         (value?.array ?? []).filter { $0.object != nil }
+    }
+
+    static func knownCreditKey(row: JSONValue) -> String? {
+        let parent = BilibiliValidators.cleanText(row["title"])
+        guard (parent.contains("《") || parent.contains("「")), row["videos"]?.int == 1 else { return nil }
+        let seconds = BilibiliValidators.parseDurationSeconds(row["duration"])
+        let desc = [row["desc"]?.string, row["description"]?.string, row["intro"]?.string]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let parsed = BilibiliTitleParser.credit(
+            raw: parent,
+            parent: parent,
+            multi: false,
+            page: nil,
+            duration: seconds,
+            desc: desc
+        )
+        guard !parsed.singer.isEmpty, !parsed.anthology else { return nil }
+        return BilibiliTitleParser.creditKey(name: parsed.name, singer: parsed.singer)
     }
 
     static func identity(of song: ProviderSong) throws -> (bvid: String, cid: String) {
@@ -602,7 +649,8 @@ enum BilibiliModels {
 
         let staffList = multi ? [] : objectList(row["staff"]).filter { member in
             let role = BilibiliValidators.cleanText(member["title"])
-            return role.range(of: #"^(?:演唱|主唱|歌手|翻唱|vocals?)$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            let ns = role as NSString
+            return staffRoleRegex.firstMatch(in: role, range: NSRange(location: 0, length: ns.length)) != nil
         }
         let vocals = staffList.map { BilibiliValidators.cleanText($0["name"]) }.filter { !$0.isEmpty }.joined(separator: " / ")
         let isStaffCover = staffList.contains { BilibiliValidators.cleanText($0["title"]) == "翻唱" }
@@ -657,17 +705,11 @@ enum BilibiliModels {
             PluginData.handleKey: .string(handle),
             "bvid": .string(bvid),
             "cid": .string(cid),
-            "aid": .string(aid),
-            "mid": .string(mid),
-            "uploader": .string(uploader),
-            "singer": .string(parsed.singer),
-            "versions": .array(parsed.tags.map(JSONValue.string)),
-            "anthology": .bool(parsed.anthology),
-            "videoTitle": .string(parent),
-            "page": .number(Double(part?["page"]?.int ?? 1)),
-            "part": .string(partTitle),
-            "multi": .bool(multi)
+            "page": .number(Double(part?["page"]?.int ?? 1))
         ]
+        if !aid.isEmpty {
+            data["aid"] = .string(aid)
+        }
         if !artistsArray.isEmpty {
             data[BilibiliConstants.artistsKey] = .array(artistsArray)
         }
@@ -783,7 +825,6 @@ enum BilibiliModels {
         if isLiked { data[BilibiliConstants.likedKey] = .bool(true) }
         if !creatorName.isEmpty { data[BilibiliConstants.creatorNameKey] = .string(creatorName) }
         if let creatorAvatar { data[BilibiliConstants.creatorAvatarKey] = .string(creatorAvatar.absoluteString) }
-        if !description.isEmpty { data[BilibiliConstants.descriptionKey] = .string(description) }
 
         var item = ProviderPlaylist(id: 0, name: title, coverURL: coverURL, trackCount: trackCount, source: .bilibili)
         item.reference = .plugin(.bilibili, data)
@@ -964,23 +1005,19 @@ enum BilibiliModels {
     static func parseEmbeddedLRC(_ raw: String, duration: Double) -> String? {
         guard !raw.isEmpty else { return nil }
         var offsetMS = 0.0
-        if let regex = try? NSRegularExpression(pattern: #"^\s*\[offset:\s*([+-]?\d+)\s*\]"#, options: [.caseInsensitive, .anchorsMatchLines]) {
-            let ns = raw as NSString
-            if let m = regex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) {
-                offsetMS = Double(ns.substring(with: m.range(at: 1))) ?? 0
-            }
+        let rawNS = raw as NSString
+        if let m = lrcOffsetRegex.firstMatch(in: raw, range: NSRange(location: 0, length: rawNS.length)) {
+            offsetMS = Double(rawNS.substring(with: m.range(at: 1))) ?? 0
         }
-        guard let lineRegex = try? NSRegularExpression(pattern: #"^\s*((?:\[\d{1,3}:[0-5]\d(?:[.:]\d{1,3})?\]\s*)+)(.*)$"#),
-              let stampRegex = try? NSRegularExpression(pattern: #"\[(\d+):(\d+)(?:[.:](\d+))?\]"#) else { return nil }
         var rows: [(from: Double, content: String)] = []
         for line in raw.components(separatedBy: .newlines) {
             let ns = line as NSString
-            guard let m = lineRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { continue }
+            guard let m = lrcLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { continue }
             let text = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             let stampsStr = ns.substring(with: m.range(at: 1))
             let sns = stampsStr as NSString
-            for sm in stampRegex.matches(in: stampsStr, range: NSRange(location: 0, length: sns.length)) {
+            for sm in lrcStampRegex.matches(in: stampsStr, range: NSRange(location: 0, length: sns.length)) {
                 let min = Double(sns.substring(with: sm.range(at: 1))) ?? 0
                 let sec = Double(sns.substring(with: sm.range(at: 2))) ?? 0
                 let fracStr = sm.range(at: 3).location != NSNotFound ? sns.substring(with: sm.range(at: 3)) : ""

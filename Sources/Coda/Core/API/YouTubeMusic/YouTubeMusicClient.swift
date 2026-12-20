@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 // Pure-Swift InnerTube HTTP client for YouTube Music.
 // Uses URLSession (ephemeral, cookies disabled) + CryptoKit (SHA1 SAPISIDHASH, SHA256 accountKey).
@@ -224,6 +225,51 @@ struct YouTubeMusicSession: Sendable, Equatable {
     }
 }
 
+/// Synchronously shared between `YouTubeMusicPlatform` (@MainActor) and `YouTubeMusicClient` (actor)
+/// so session restore/adopt/clear never race with in-flight API requests.
+final class YouTubeMusicSessionStore: Sendable {
+    struct State: Sendable {
+        var session: YouTubeMusicSession? = nil
+        var generation: UInt64 = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var session: YouTubeMusicSession? {
+        lock.withLock { $0.session }
+    }
+
+    var fingerprint: String? {
+        lock.withLock { $0.session?.fingerprint }
+    }
+
+    func snapshot() -> (session: YouTubeMusicSession?, generation: UInt64) {
+        lock.withLock { ($0.session, $0.generation) }
+    }
+
+    func replace(_ next: YouTubeMusicSession?) {
+        lock.withLock { state in
+            if state.session != next {
+                state.session = next
+                state.generation &+= 1
+            }
+        }
+    }
+
+    func updatePremium(_ isPremium: Bool) {
+        lock.withLock { state in
+            state.session?.premium = isPremium
+        }
+    }
+
+    func updateVisitor(_ visitor: String) {
+        guard !visitor.isEmpty else { return }
+        lock.withLock { state in
+            state.session?.visitor = visitor
+        }
+    }
+}
+
 actor YouTubeMusicClient {
     static let musicOrigin = "https://music.youtube.com"
     static let webOrigin = "https://www.youtube.com"
@@ -232,20 +278,49 @@ actor YouTubeMusicClient {
     static let defaultWebVersion = "2.20260708.00.00"
     static let androidMusicVersion = "7.21.50"
 
+    private static let maxCacheEntries = 12
+    private static let maxCacheBytes = 3 * 1024 * 1024
+    private static let maxSingleCacheEntryBytes = 1024 * 1024
+
+    private struct CacheEntry {
+        /// Compact UTF-8 JSON bytes instead of expanded `[String: Any]` dictionaries.
+        let rawData: Data
+        let until: Date
+    }
+
     private let http: URLSession
-    private var session: YouTubeMusicSession?
+    private let sessionStore: YouTubeMusicSessionStore
+    private var observedGeneration: UInt64
     private var visitorData: String = ""
-    private var responseCache: [String: (until: Date, data: [String: Any])] = [:]
+    private var responseCache: [String: CacheEntry] = [:]
     private var playerHints: [String: (params: String, until: Date)] = [:]
     private var nextSlot: Date = .distantPast
     private var pausedUntil: Date = .distantPast
 
-    init(session: YouTubeMusicSession? = nil) {
+    init(sessionStore: YouTubeMusicSessionStore = .init()) {
         self.http = NativePlatformHTTP.makeEphemeralSession(
             requestTimeout: 12, resourceTimeout: 20
         )
-        self.session = session
-        self.visitorData = session?.visitor ?? ""
+        self.sessionStore = sessionStore
+        let snap = sessionStore.snapshot()
+        self.observedGeneration = snap.generation
+        self.visitorData = snap.session?.visitor ?? ""
+    }
+
+    init(session: YouTubeMusicSession?) {
+        let store = YouTubeMusicSessionStore()
+        store.replace(session)
+        self.http = NativePlatformHTTP.makeEphemeralSession(
+            requestTimeout: 12, resourceTimeout: 20
+        )
+        self.sessionStore = store
+        let snap = store.snapshot()
+        self.observedGeneration = snap.generation
+        self.visitorData = snap.session?.visitor ?? ""
+    }
+
+    deinit {
+        http.finishTasksAndInvalidate()
     }
 
     private var language: String {
@@ -257,18 +332,32 @@ actor YouTubeMusicClient {
         return "en"
     }
 
-    func setSession(_ next: YouTubeMusicSession?) {
-        session = next
-        visitorData = next?.visitor ?? ""
-        invalidateCaches()
+    @discardableResult
+    private func syncSessionIfNeeded() -> YouTubeMusicSession? {
+        let snap = sessionStore.snapshot()
+        if snap.generation != observedGeneration {
+            observedGeneration = snap.generation
+            visitorData = snap.session?.visitor ?? ""
+            invalidateCaches()
+        }
+        return snap.session
     }
 
-    func currentSession() -> YouTubeMusicSession? { session }
+    func setSession(_ next: YouTubeMusicSession?) {
+        sessionStore.replace(next)
+        _ = syncSessionIfNeeded()
+    }
 
-    func cachedPremium() -> Bool? { session?.premium }
+    func currentSession() -> YouTubeMusicSession? {
+        syncSessionIfNeeded()
+    }
+
+    func cachedPremium() -> Bool? {
+        syncSessionIfNeeded()?.premium
+    }
 
     func updatePremium(_ isPremium: Bool) {
-        session?.premium = isPremium
+        sessionStore.updatePremium(isPremium)
     }
 
     func invalidateCaches() {
@@ -285,9 +374,25 @@ actor YouTubeMusicClient {
     }
 
     func post(path: String, body: [String: Any], clientKind: ClientKind = .webRemix,
-              write: Bool = false, cursor: String? = nil) async throws -> [String: Any] {
+              write: Bool = false, cursor: String? = nil,
+              overrideSession: YouTubeMusicSession? = nil) async throws -> [String: Any] {
+        try await postRaw(
+            path: path,
+            body: body,
+            clientKind: clientKind,
+            write: write,
+            cursor: cursor,
+            overrideSession: overrideSession
+        ).json
+    }
+
+    private func postRaw(path: String, body: [String: Any], clientKind: ClientKind = .webRemix,
+                         write: Bool = false, cursor: String? = nil,
+                         overrideSession: YouTubeMusicSession? = nil) async throws -> (rawData: Data, json: [String: Any]) {
         try Task.checkCancellation()
-        let activeSession = clientKind == .androidMusic ? nil : session
+        let isOverride = overrideSession != nil
+        let effectiveSession = overrideSession ?? syncSessionIfNeeded()
+        let activeSession = clientKind == .androidMusic ? nil : effectiveSession
         let isWeb = clientKind == .web
         let isTimed = clientKind == .androidMusic
         let useParent = isWeb && (activeSession?.parentDomain == true)
@@ -318,13 +423,18 @@ actor YouTubeMusicClient {
             clientHeaderID = "21"
         }
 
+        let activeVisitor = isOverride ? (overrideSession?.visitor ?? "") : visitorData
         var clientContext: [String: Any] = [
             "clientName": clientName,
             "clientVersion": clientVersion,
             "hl": language
         ]
-        if !visitorData.isEmpty && !isTimed && !isWeb {
-            clientContext["visitorData"] = visitorData
+        if isTimed {
+            clientContext["osName"] = "Android"
+            clientContext["osVersion"] = "14"
+            clientContext["androidSdkVersion"] = 34
+        } else if !activeVisitor.isEmpty && !isWeb {
+            clientContext["visitorData"] = activeVisitor
         }
 
         var payload = body
@@ -334,12 +444,19 @@ actor YouTubeMusicClient {
         }
         payload["context"] = context
 
-        var query = "?prettyPrint=false"
-        if let cursor, !cursor.isEmpty {
-            let encoded = cursor.replacingOccurrences(of: "+", with: "%2B")
-            query += "&ctoken=\(encoded)&continuation=\(encoded)"
+        guard var components = URLComponents(string: "\(targetOrigin)/youtubei/v1/\(path)") else {
+            throw ProviderRequestError.unknown("Invalid YouTube Music URL")
         }
-        guard let url = URL(string: "\(targetOrigin)/youtubei/v1/\(path)\(query)") else {
+        var queryItems = [URLQueryItem(name: "prettyPrint", value: "false")]
+        if let cursor, !cursor.isEmpty {
+            queryItems.append(URLQueryItem(name: "ctoken", value: cursor))
+            queryItems.append(URLQueryItem(name: "continuation", value: cursor))
+        }
+        components.queryItems = queryItems
+        if let encodedQuery = components.percentEncodedQuery, encodedQuery.contains("+") {
+            components.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
+        guard let url = components.url else {
             throw ProviderRequestError.unknown("Invalid YouTube Music URL")
         }
 
@@ -348,13 +465,16 @@ actor YouTubeMusicClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(clientHeaderID, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-        if !visitorData.isEmpty && !isTimed && !isWeb {
-            request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        if isTimed {
+            request.setValue("com.google.android.apps.youtube.music/\(Self.androidMusicVersion) (Linux; U; Android 14)", forHTTPHeaderField: "User-Agent")
+        } else if !activeVisitor.isEmpty && !isWeb {
+            request.setValue(activeVisitor, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
 
         let site = isWeb ? Self.webOrigin : Self.musicOrigin
         request.setValue(site, forHTTPHeaderField: "Origin")
-        if let activeSession, !isTimed, (!isWeb || activeSession.parentDomain) {
+        let sendsAuth = activeSession != nil && !isTimed && (!isWeb || activeSession!.parentDomain)
+        if sendsAuth, let activeSession {
             request.setValue(activeSession.authorizationHeader(for: site), forHTTPHeaderField: "Authorization")
             request.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
             request.setValue(activeSession.authUser, forHTTPHeaderField: "X-Goog-AuthUser")
@@ -383,23 +503,25 @@ actor YouTubeMusicClient {
         let isPlayerRefusal = path == "player"
             && !YouTubeMusicParser.str((json["playabilityStatus"] as? [String: Any])?["status"]).isEmpty
             && YouTubeMusicParser.str((json["playabilityStatus"] as? [String: Any])?["status"]) != "OK"
-        if activeSession != nil && !isTimed && !isPlayerRefusal {
+        if sendsAuth && !isPlayerRefusal {
             let logged = YouTubeMusicParser.signedIn(json)
             if isWeb ? (logged != true) : (logged == false) {
                 throw ProviderRequestError.needLogin
             }
         }
 
-        // Update visitor data & player hints on read responses.
-        if !isTimed && !isWeb, let ctx = json["responseContext"] as? [String: Any] {
-            let v = YouTubeMusicSession.sanitizeVisitor(ctx["visitorData"] as? String)
-            if !v.isEmpty {
-                visitorData = v
-                session?.visitor = v
+        // Update visitor data & player hints on active-session read responses only.
+        if !isOverride {
+            if !isTimed && !isWeb, let ctx = json["responseContext"] as? [String: Any] {
+                let v = YouTubeMusicSession.sanitizeVisitor(ctx["visitorData"] as? String)
+                if !v.isEmpty {
+                    visitorData = v
+                    sessionStore.updateVisitor(v)
+                }
             }
-        }
-        if !isTimed && ["search", "music/get_queue", "next", "browse"].contains(path) {
-            rememberHints(from: json)
+            if !isTimed && ["search", "music/get_queue", "next", "browse"].contains(path) {
+                rememberHints(from: json)
+            }
         }
 
         if YouTubeMusicParser.rows(json["alerts"]).contains(where: {
@@ -409,7 +531,7 @@ actor YouTubeMusicClient {
                 ? providerLocalized("YouTube Music 操作失败", "YouTube Music write failed")
                 : providerLocalized("内容不存在或暂不可用", "Content unavailable"))
         }
-        return json
+        return (data, json)
     }
 
     private func sendWithThrottle(_ request: URLRequest, allowRetry: Bool) async throws -> Data {
@@ -419,13 +541,13 @@ actor YouTubeMusicClient {
             if pausedUntil > now {
                 throw ProviderRequestError.httpStatus(429, providerLocalized("请求过于频繁，请稍后再试", "Rate limited"))
             }
-            if nextSlot > now {
-                let delay = nextSlot.timeIntervalSince(now)
-                if delay < 2.0 {
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                }
+            // Reserve the slot BEFORE suspending so concurrent tasks serialize cleanly across actor reentrancy.
+            let slot = max(now, nextSlot)
+            nextSlot = slot.addingTimeInterval(0.08)
+            let delay = slot.timeIntervalSince(now)
+            if delay > 0 {
+                try await Task.sleep(nanoseconds: UInt64(min(delay, 2.0) * 1_000_000_000))
             }
-            nextSlot = Date().addingTimeInterval(0.08)
 
             let data: Data
             let response: URLResponse
@@ -467,7 +589,8 @@ actor YouTubeMusicClient {
     }
 
     private func rememberHints(from data: [String: Any]) {
-        let until = Date().addingTimeInterval(120)
+        let now = Date()
+        let until = now.addingTimeInterval(120)
         let renderers: Set<String> = ["musicResponsiveListItemRenderer", "musicTwoRowItemRenderer", "playlistPanelVideoRenderer"]
         for row in YouTubeMusicParser.findAll(data, keys: renderers) {
             let flex0 = YouTubeMusicParser.rows(row["flexColumns"]).first
@@ -487,8 +610,12 @@ actor YouTubeMusicClient {
                 if YouTubeMusicParser.str(watch["videoId"]) == vid,
                    let params = watch["playerParams"] as? String, !params.isEmpty, params.count <= 1024 {
                     playerHints[vid] = (params, until)
-                    if playerHints.count > 96, let oldest = playerHints.keys.first {
-                        playerHints.removeValue(forKey: oldest)
+                    if playerHints.count > 96 {
+                        playerHints = playerHints.filter { $0.value.until > now }
+                        while playerHints.count > 96,
+                              let oldest = playerHints.min(by: { $0.value.until < $1.value.until })?.key {
+                            playerHints.removeValue(forKey: oldest)
+                        }
                     }
                     break
                 }
@@ -505,26 +632,37 @@ actor YouTubeMusicClient {
 
     // MARK: - Cached Reads & Writes
 
-    func read(path: String, body: [String: Any], ttl: TimeInterval = 45,
-              fresh: Bool = false, cursor: String? = nil, clientKind: ClientKind = .webRemix) async throws -> [String: Any] {
-        let keyData = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
-        let key = "\(clientKind)|\(path)|\(cursor ?? "")|\(String(decoding: keyData, as: UTF8.self))"
-        if !fresh, ttl > 0, let cached = responseCache[key], cached.until > Date() {
-            return cached.data
-        }
-        let data = try await post(path: path, body: body, clientKind: clientKind, write: false, cursor: cursor)
-        if ttl > 0 {
-            responseCache[key] = (Date().addingTimeInterval(ttl), data)
-            if responseCache.count > 12 {
-                let now = Date()
-                responseCache = responseCache.filter { $0.value.until > now }
-                if responseCache.count > 12 {
-                    let overflow = responseCache.sorted { $0.value.until < $1.value.until }.prefix(responseCache.count - 12)
-                    for (k, _) in overflow { responseCache.removeValue(forKey: k) }
-                }
+    private func trimResponseCacheBudget() {
+        var totalBytes = responseCache.values.reduce(0) { $0 + $1.rawData.count }
+        guard responseCache.count > Self.maxCacheEntries || totalBytes > Self.maxCacheBytes else { return }
+        let sortedKeys = responseCache.sorted { $0.value.until < $1.value.until }.map(\.key)
+        for key in sortedKeys {
+            guard responseCache.count > Self.maxCacheEntries || totalBytes > Self.maxCacheBytes else { break }
+            if let removed = responseCache.removeValue(forKey: key) {
+                totalBytes -= removed.rawData.count
             }
         }
-        return data
+    }
+
+    func read(path: String, body: [String: Any], ttl: TimeInterval = 45,
+              fresh: Bool = false, cursor: String? = nil, clientKind: ClientKind = .webRemix) async throws -> [String: Any] {
+        _ = syncSessionIfNeeded()
+        let keyData = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
+        let key = "\(clientKind)|\(path)|\(cursor ?? "")|\(String(decoding: keyData, as: UTF8.self))"
+        if !fresh, ttl > 0, let cached = responseCache[key], cached.until > Date(),
+           let decoded = (try? JSONSerialization.jsonObject(with: cached.rawData)) as? [String: Any] {
+            return decoded
+        }
+        let (rawData, json) = try await postRaw(path: path, body: body, clientKind: clientKind, write: false, cursor: cursor)
+        if ttl > 0, rawData.count <= Self.maxSingleCacheEntryBytes {
+            let now = Date()
+            if responseCache.count >= Self.maxCacheEntries {
+                responseCache = responseCache.filter { $0.value.until > now }
+            }
+            responseCache[key] = CacheEntry(rawData: rawData, until: now.addingTimeInterval(ttl))
+            trimResponseCacheBudget()
+        }
+        return json
     }
 
     func browse(_ browseID: String, params: String? = nil, ttl: TimeInterval = 45,
@@ -535,7 +673,7 @@ actor YouTubeMusicClient {
     }
 
     func write(path: String, body: [String: Any]) async throws -> [String: Any] {
-        guard session != nil else { throw ProviderRequestError.needLogin }
+        guard syncSessionIfNeeded() != nil else { throw ProviderRequestError.needLogin }
         defer { invalidateCaches() }
         let data = try await post(path: path, body: body, clientKind: .webRemix, write: true)
         let status = YouTubeMusicParser.str(data["status"])
@@ -547,9 +685,10 @@ actor YouTubeMusicClient {
 
     // MARK: - Identity & Multi-Signal Premium Verification
 
-    func verifyIdentity(initial: Bool) async throws -> (profile: PlatformProfile, isPremium: Bool?, visitor: String?) {
-        guard let current = session else { throw ProviderRequestError.needLogin }
-        let menuData = try await post(path: "account/account_menu", body: [:], clientKind: .webRemix)
+    func verifyIdentity(initial: Bool, overrideSession: YouTubeMusicSession? = nil) async throws -> (profile: PlatformProfile, isPremium: Bool?, visitor: String?) {
+        let isOverride = overrideSession != nil
+        guard let current = overrideSession ?? syncSessionIfNeeded() else { throw ProviderRequestError.needLogin }
+        let menuData = try await post(path: "account/account_menu", body: [:], clientKind: .webRemix, overrideSession: overrideSession)
         let (headers, _) = YouTubeMusicParser.accountRenderers(menuData)
         guard let header = headers.first else {
             throw ProviderRequestError.needLogin
@@ -561,14 +700,17 @@ actor YouTubeMusicClient {
         let menuSignedIn = YouTubeMusicParser.signedIn(menuData) == true
 
         var channelItem: YouTubeMusicParser.AccountItem?
-        if (ids.channel.isEmpty && ids.handle.isEmpty) || (!initial && current.userID.hasPrefix("ytm-")) {
+        // Only query `.web` `accounts_list` when cookies cover `.youtube.com` (`parentDomain == true`);
+        // music.youtube.com-only cookies cannot authenticate against www.youtube.com.
+        if current.parentDomain && ((ids.channel.isEmpty && ids.handle.isEmpty) || (!initial && current.userID.hasPrefix("ytm-"))) {
             let listData = try await post(
                 path: "account/accounts_list",
                 body: [
                     "requestType": "ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER",
                     "callCircumstance": "SWITCHING_USERS_FULL"
                 ],
-                clientKind: .web
+                clientKind: .web,
+                overrideSession: overrideSession
             )
             let (present, selected) = YouTubeMusicParser.accountItems(listData)
             if present, let resolved = YouTubeMusicParser.selectedIdentity(selected), !resolved.disabled && !resolved.conflict {
@@ -596,7 +738,12 @@ actor YouTubeMusicClient {
         }
 
         if initial {
-            let libData = try await post(path: "browse", body: ["browseId": "FEmusic_liked_playlists"], clientKind: .webRemix)
+            let libData = try await post(
+                path: "browse",
+                body: ["browseId": "FEmusic_liked_playlists"],
+                clientKind: .webRemix,
+                overrideSession: overrideSession
+            )
             if YouTubeMusicParser.signedIn(libData) == false {
                 throw ProviderRequestError.needLogin
             }
@@ -609,10 +756,21 @@ actor YouTubeMusicClient {
             avatarURL: avatar
         )
         let premium = YouTubeMusicParser.premiumFromMenu(menuData)
-        if let premium {
-            session?.premium = premium
+        if let premium, !isOverride {
+            sessionStore.updatePremium(premium)
         }
-        return (profile, premium ?? session?.premium, visitorData.isEmpty ? nil : visitorData)
+        let ctxVisitor = YouTubeMusicSession.sanitizeVisitor(
+            (menuData["responseContext"] as? [String: Any])?["visitorData"] as? String
+        )
+        let resolvedVisitor: String?
+        if !ctxVisitor.isEmpty {
+            resolvedVisitor = ctxVisitor
+        } else if !isOverride && !visitorData.isEmpty {
+            resolvedVisitor = visitorData
+        } else {
+            resolvedVisitor = current.visitor.isEmpty ? nil : current.visitor
+        }
+        return (profile, premium ?? current.premium, resolvedVisitor)
     }
 
     // MARK: - Player & Stream Resolution
@@ -621,6 +779,7 @@ actor YouTubeMusicClient {
         guard !YouTubeMusicParser.videoID(videoID).isEmpty else {
             throw ProviderRequestError.unknown(providerLocalized("无效的视频 ID", "Invalid video ID"))
         }
+        let current = syncSessionIfNeeded()
         var body: [String: Any] = [
             "videoId": videoID,
             "isAudioOnly": true,
@@ -634,32 +793,77 @@ actor YouTubeMusicClient {
             body["params"] = params
         }
 
-        let data = try await read(path: "player", body: body, ttl: 25, fresh: fresh, clientKind: .webRemix)
-        let isSignedIn = session != nil
-        var isPremium = session?.premium == true
-        if case .premium = YouTubeMusicParser.premiumFromContext(data) {
-            isPremium = true
-            if isSignedIn { session?.premium = true }
-        } else if case .free = YouTubeMusicParser.premiumFromContext(data), session?.premium == nil {
-            if isSignedIn { session?.premium = false }
+        let isSignedIn = current != nil
+        var isPremium = current?.premium == true
+        var result: YouTubeMusicCipher.ExtractionResult?
+        var webRemixError: Error?
+
+        do {
+            let data = try await read(path: "player", body: body, ttl: 25, fresh: fresh, clientKind: .webRemix)
+            if case .premium = YouTubeMusicParser.premiumFromContext(data) {
+                isPremium = true
+                if isSignedIn { sessionStore.updatePremium(true) }
+            } else if case .free = YouTubeMusicParser.premiumFromContext(data), current?.premium == nil {
+                if isSignedIn { sessionStore.updatePremium(false) }
+            }
+            let extracted = YouTubeMusicCipher.extractStreams(
+                from: data,
+                videoID: videoID,
+                signatureTimestamp: YouTubeMusicCipher.supportedSTS,
+                isPremium: isPremium,
+                isSignedIn: isSignedIn
+            )
+            if extracted.hasHighQualityAAC && isSignedIn {
+                sessionStore.updatePremium(true)
+                isPremium = true
+            }
+            result = extracted
+        } catch let error as ProviderRequestError {
+            if case .httpStatus(403, _) = error {
+                webRemixError = error
+            } else {
+                throw error
+            }
         }
 
-        var result = YouTubeMusicCipher.extractStreams(
-            from: data,
-            videoID: videoID,
-            signatureTimestamp: YouTubeMusicCipher.supportedSTS,
-            isPremium: isPremium,
-            isSignedIn: isSignedIn
-        )
-        if result.hasHighQualityAAC && isSignedIn {
-            session?.premium = true
+        let canFallback = result == nil || (result!.playable.isEmpty && !result!.isLoginRequired && !result!.isMembershipRequired)
+
+        // Fallback 1: unencrypted ANDROID_MUSIC player when WEB_REMIX returns unplayable/ciphered streams or 403.
+        if canFallback {
+            if let androidData = try? await read(
+                path: "player",
+                body: ["videoId": videoID, "contentCheckOk": true, "racyCheckOk": true],
+                ttl: 25,
+                fresh: fresh,
+                clientKind: .androidMusic
+            ) {
+                let androidResult = YouTubeMusicCipher.extractStreams(
+                    from: androidData,
+                    videoID: videoID,
+                    signatureTimestamp: nil,
+                    isPremium: false,
+                    isSignedIn: false
+                )
+                if !androidResult.playable.isEmpty {
+                    result = androidResult
+                }
+            }
         }
 
-        // Public video fallback to WEB client when WEB_REMIX lacks playable standalone audio.
-        if result.needsWebFallback && (session == nil || session?.parentDomain == true) {
+        // Fallback 2: WEB client with supported STS when still unplayable for public videos.
+        if (result == nil || (result!.playable.isEmpty && result!.needsWebFallback))
+            && (current == nil || current?.parentDomain == true) {
             if let webData = try? await read(
                 path: "player",
-                body: ["videoId": videoID, "isAudioOnly": true],
+                body: [
+                    "videoId": videoID,
+                    "isAudioOnly": true,
+                    "playbackContext": [
+                        "contentPlaybackContext": [
+                            "signatureTimestamp": YouTubeMusicCipher.supportedSTS
+                        ]
+                    ]
+                ],
                 ttl: 25,
                 fresh: fresh,
                 clientKind: .web
@@ -667,8 +871,8 @@ actor YouTubeMusicClient {
                 let webResult = YouTubeMusicCipher.extractStreams(
                     from: webData,
                     videoID: videoID,
-                    signatureTimestamp: nil,
-                    isPremium: isPremium || result.hasHighQualityAAC,
+                    signatureTimestamp: YouTubeMusicCipher.supportedSTS,
+                    isPremium: isPremium || (result?.hasHighQualityAAC ?? false),
                     isSignedIn: isSignedIn
                 )
                 if !webResult.playable.isEmpty {
@@ -676,7 +880,11 @@ actor YouTubeMusicClient {
                 }
             }
         }
-        return result
+
+        if let result {
+            return result
+        }
+        throw webRemixError ?? ProviderRequestError.unknown(providerLocalized("未找到可播放的 AAC 音频流", "No playable AAC audio stream found"))
     }
 
     static func decorateStreamURL(_ stream: YouTubeMusicCipher.ExtractedStream) -> String {
@@ -698,7 +906,7 @@ actor YouTubeMusicClient {
     // MARK: - Pagination Helper
 
     func collect<T>(path: String, initial: [String: Any], browseBody: [String: Any]? = nil,
-                    target: Int = Int.max, key: ((T) -> String)? = nil,
+                    target: Int = Int.max, fresh: Bool = false, key: ((T) -> String)? = nil,
                     extract: ([String: Any]) -> ([T], String, Bool)) async throws -> (items: [T], more: Bool) {
         var items: [T] = []
         var cursors = Set<String>()
@@ -721,9 +929,9 @@ actor YouTubeMusicClient {
             cursors.insert(next)
 
             if let browseBody, !bodyToken {
-                current = try await post(path: path, body: browseBody, clientKind: .webRemix, write: false, cursor: next)
+                current = try await read(path: path, body: browseBody, ttl: 30, fresh: fresh, cursor: next, clientKind: .webRemix)
             } else {
-                current = try await post(path: path, body: ["continuation": next], clientKind: .webRemix, write: false)
+                current = try await read(path: path, body: ["continuation": next], ttl: 30, fresh: fresh, clientKind: .webRemix)
             }
         }
         return (items, true)

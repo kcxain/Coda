@@ -197,33 +197,30 @@ private struct AppRootNavigationTitle: ViewModifier {
 
 private struct AppNavigationBarBackground: ViewModifier {
     @State private var mainTitleHidden: Bool?
+    #if os(iOS)
     @State private var pageBackground: Color?
-    var phoneLayout = PhonePageLayout()
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
-    #if os(macOS)
-    @ObservedObject private var player = PlayerChromeState.shared
     #endif
+    var phoneLayout = PhonePageLayout()
+
+    @ViewBuilder
     func body(content: Content) -> some View {
+        #if os(iOS)
         titleTracking(content)
-            #if os(iOS)
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)
             .modifier(PhoneNavigationGlass(backgroundColor: pageBackground))
-            #else
-            // MainWindowConfigurator controls NSToolbar visibility. Hiding the
-            // SwiftUI window toolbar also removes the native window buttons
-            // from a hidden-titlebar window on current macOS releases.
-            .toolbar {
-                if phoneLayout.isEnabled && player.showNowPlaying {
-                    ToolbarItem(placement: .principal) {
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
-            #endif
             .onPreferenceChange(AppPageBackgroundKey.self) { pageBackground = $0 }
+        #else
+        if phoneLayout.isEnabled {
+            titleTracking(content)
+                .modifier(MacCompactNowPlayingToolbar())
+        } else {
+            // Wide macOS windows have a static floating top chrome that never
+            // changes on scroll: bypass both GeometryReader preference passes.
+            content
+        }
+        #endif
     }
 
     private func titleTracking(_ content: Content) -> some View {
@@ -248,6 +245,27 @@ private struct AppNavigationBarBackground: ViewModifier {
             .transformPreference(AppMainTitleHiddenKey.self) { $0 = nil }
     }
 }
+
+#if os(macOS)
+private struct MacCompactNowPlayingToolbar: ViewModifier {
+    @ObservedObject private var player = PlayerChromeState.shared
+
+    func body(content: Content) -> some View {
+        // MainWindowConfigurator controls NSToolbar visibility. Hiding the
+        // SwiftUI window toolbar also removes the native window buttons
+        // from a hidden-titlebar window on current macOS releases.
+        content.toolbar {
+            if player.showNowPlaying {
+                ToolbarItem(placement: .principal) {
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 /// Decorate the system bar on older releases; UIKit still owns layout,

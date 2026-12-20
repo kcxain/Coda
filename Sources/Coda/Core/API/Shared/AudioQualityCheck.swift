@@ -17,71 +17,40 @@ enum AudioQualityCheck {
         return nil
     }
 
-    static func isLossless(_ codec: String) -> Bool {
-        ["flac", "alac", "wav", "wave", "pcm", "lpcm", "ape"].contains(codec.lowercased())
-    }
-
-    static func isLossy(_ codec: String) -> Bool {
-        ["aac", "mp4a", "he-aac", "mp3", "mpeg", "opus", "vorbis", "ogg"].contains(codec.lowercased())
-    }
-
     static func losslessTier(sampleRate: Double, bitDepth: Int) -> AudioQuality {
         // Match the existing Coda FLAC distinction above CD-class resolution.
         sampleRate > 48_000 || bitDepth > 16 ? .hires : .lossless
     }
 
     static func flacTier(header: Data) -> AudioQuality? {
-        let bytes = Array(header.prefix(42))
-        guard bytes.count == 42, bytes.prefix(4).elementsEqual("fLaC".utf8),
-              bytes[4] & 0x7f == 0, bytes[5] == 0, bytes[6] == 0, bytes[7] == 34 else { return nil }
-        let info = bytes[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        let sampleRate = info >> 44
-        let bitDepth = ((info >> 36) & 31) + 1
-        guard sampleRate > 0 else { return nil }
-        return losslessTier(sampleRate: Double(sampleRate), bitDepth: Int(bitDepth))
-    }
-
-    /// The channel count a FLAC header declares: more than two is a
-    /// surround (spatial) mix.
-    static func flacChannels(header: Data) -> Int? {
-        let bytes = Array(header.prefix(42))
-        guard bytes.count == 42, bytes.prefix(4).elementsEqual("fLaC".utf8), bytes[7] == 34 else { return nil }
-        let info = bytes[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        return Int((info >> 41) & 7) + 1
-    }
-
-    static func remoteTier(url address: String, session: URLSession, bitrate: Double? = nil) async -> AudioQuality? {
-        await remoteProbe(url: address, session: session, bitrate: bitrate)?.tier
-    }
-
-    /// The tier and, for FLAC, the channel count of a remote stream, from
-    /// its first 42 bytes.
-    static func remoteProbe(url address: String, session: URLSession,
-                            bitrate: Double? = nil) async -> (tier: AudioQuality?, channels: Int?)? {
-        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              url.host != nil else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 5)
-        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
-        guard let (bytes, response) = try? await session.bytes(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
-        var header = Data()
-        do {
-            for try await byte in bytes {
-                header.append(byte)
-                if header.count == 42 { break }
+        guard header.count >= 42 else { return nil }
+        return header.withUnsafeBytes { raw -> AudioQuality? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43 else {
+                return nil
             }
-        } catch { return nil }
-        return (tier(header: header, mimeType: http.mimeType, bitrate: bitrate), flacChannels(header: header))
-    }
-
-    /// Tier from the first bytes of a stream (at least 42 for FLAC), e.g. a
-    /// Range probe that already fetched them.
-    static func tier(header: Data, mimeType: String?, bitrate: Double? = nil) -> AudioQuality? {
-        if let tier = flacTier(header: header) { return tier }
-        let type = mimeType?.lowercased()
-        let mp3 = type == "audio/mpeg" && header.starts(with: "ID3".utf8)
-        let adts = type == "audio/aac" && header.count >= 2 && header[0] == 0xff && header[1] & 0xf6 == 0xf0
-        return mp3 || adts ? (lossyTier(bitrate: bitrate) ?? .standard) : nil
+            var offset = 4
+            while offset + 4 <= bytes.count {
+                let h = bytes[offset]
+                let isLast = (h & 0x80) != 0
+                let blockType = h & 0x7F
+                let len = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+                offset += 4
+                if blockType == 0 && len >= 18 && offset + 18 <= bytes.count {
+                    let b10 = Int(bytes[offset + 10])
+                    let b11 = Int(bytes[offset + 11])
+                    let b12 = Int(bytes[offset + 12])
+                    let b13 = Int(bytes[offset + 13])
+                    let sampleRate = (b10 << 12) | (b11 << 4) | (b12 >> 4)
+                    let bitDepth = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1
+                    guard sampleRate > 0 else { return nil }
+                    return losslessTier(sampleRate: Double(sampleRate), bitDepth: bitDepth)
+                }
+                offset += len
+                if isLast { break }
+            }
+            return nil
+        }
     }
 
     static func localLevel(url: URL, reported: String?) -> String? {

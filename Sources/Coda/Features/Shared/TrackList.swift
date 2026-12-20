@@ -279,7 +279,7 @@ struct TrackRow: View {
         }
         #if os(macOS)
         .onTapGesture {
-            playSelectedTrack()
+            playOrToggleTrack()
         }
         #else
         .onTapGesture {
@@ -623,11 +623,11 @@ struct TrackRow: View {
             }
         }
         Divider()
-        Button("复制链接") {
-            Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
-            ToastCenter.shared.show(String(localized: "链接已复制"))
-        }
         if let url = track.musicShareURL {
+            Button("复制链接") {
+                Platform.copyToPasteboard(string: url.absoluteString)
+                ToastCenter.shared.show(String(localized: "链接已复制"))
+            }
             ShareLink(item: url) {
                 Text("分享")
             }
@@ -673,24 +673,20 @@ struct PlayingIndicator: View {
     var color: Color = Theme.accent
 
     var body: some View {
+        #if os(macOS)
+        // Zero-CPU static state indicator on macOS (no 30 Hz Timer or AudioSpectrum tap).
+        Image(systemName: animating ? "waveform" : "pause.fill")
+            .font(.system(size: animating ? 12 : 10, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: 16, height: 14)
+        #else
         SpectrumBars(animating: animating, color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
+        #endif
     }
 }
 
-#if os(macOS)
-private struct SpectrumBars: NSViewRepresentable {
-    var animating: Bool
-    let color: Color
-    func makeNSView(context: Context) -> SpectrumBarsView { SpectrumBarsView(color: color) }
-    func updateNSView(_ view: SpectrumBarsView, context: Context) {
-        view.animating = animating
-    }
-    static func dismantleNSView(_ view: SpectrumBarsView, coordinator: ()) {
-        view.animating = false
-    }
-}
-#else
+#if !os(macOS)
 private struct SpectrumBars: UIViewRepresentable {
     var animating: Bool
     let color: Color
@@ -702,7 +698,6 @@ private struct SpectrumBars: UIViewRepresentable {
         view.animating = false
     }
 }
-#endif
 
 final class SpectrumBarsView: PlatformView {
     static let minHeight: CGFloat = 3
@@ -717,11 +712,7 @@ final class SpectrumBarsView: PlatformView {
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
     private var isConsumingSpectrum = false
-    #if os(macOS)
-    private var visibilityObserver: AnyCancellable?
-    #else
     private var backgroundObservers: [NSObjectProtocol] = []
-    #endif
 
     var animating = false {
         didSet {
@@ -732,12 +723,6 @@ final class SpectrumBarsView: PlatformView {
 
     init(color: Color = Theme.accent) {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.width, height: Self.maxHeight))
-        #if os(macOS)
-        wantsLayer = true
-        visibilityObserver = MainWindowVisibility.shared.$isVisible
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.syncTimerState() }
-        #else
         let center = NotificationCenter.default
         backgroundObservers = [
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -747,7 +732,6 @@ final class SpectrumBarsView: PlatformView {
                 MainActor.assumeIsolated { self?.syncTimerState() }
             },
         ]
-        #endif
         buildBars(color: color)
     }
 
@@ -757,30 +741,17 @@ final class SpectrumBarsView: PlatformView {
     deinit {
         timer?.invalidate()
         if isConsumingSpectrum { AudioSpectrum.endSharedConsuming() }
-        #if os(iOS)
         let center = NotificationCenter.default
         for observer in backgroundObservers { center.removeObserver(observer) }
-        #endif
     }
 
-    #if os(macOS)
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        syncTimerState()
-    }
-    #else
     override func didMoveToWindow() {
         super.didMoveToWindow()
         syncTimerState()
     }
-    #endif
 
     private func syncTimerState() {
-        #if os(macOS)
-        let visible = window != nil && MainWindowVisibility.shared.isVisible
-        #else
         let visible = window != nil && UIApplication.shared.applicationState != .background
-        #endif
         if animating && visible {
             start()
         } else {
@@ -788,7 +759,6 @@ final class SpectrumBarsView: PlatformView {
         }
     }
 
-    /// `NSView.layer` is optional; `UIView.layer` is not.
     private var hostLayer: CALayer? { layer }
 
     private func buildBars(color: Color) {
@@ -807,17 +777,10 @@ final class SpectrumBarsView: PlatformView {
         apply(scaleForAll: Self.minHeight / Self.maxHeight)
     }
 
-    #if os(macOS)
-    override func layout() {
-        super.layout()
-        positionBars()
-    }
-    #else
     override func layoutSubviews() {
         super.layoutSubviews()
         positionBars()
     }
-    #endif
 
     private func positionBars() {
         for (i, bar) in bars.enumerated() {
@@ -900,6 +863,7 @@ final class SpectrumBarsView: PlatformView {
         CATransaction.commit()
     }
 }
+#endif
 
 // MARK: - Track list
 

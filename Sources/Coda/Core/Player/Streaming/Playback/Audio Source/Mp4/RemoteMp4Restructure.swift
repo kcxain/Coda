@@ -37,10 +37,15 @@ final class RemoteMp4Restructure {
         self.mp4Restructure = restructure
     }
 
+    private static let maximumHeaderProbeBytes = 2 * 1024 * 1024
+
     func clear() {
         mp4Restructure.clear()
         audioData = Data()
-        task?.cancel()
+        if let task {
+            task.cancel()
+            networking.remove(task: task)
+        }
         task = nil
     }
 
@@ -61,58 +66,85 @@ final class RemoteMp4Restructure {
     /// [ftyp][moov][mdat]
     ///
     func optimizeIfNeeded(completion: @escaping (Result<RestructuredData?, Error>) -> Void) {
+        var finished = false
+        let finishOnce: (Result<RestructuredData?, Error>) -> Void = { result in
+            guard !finished else { return }
+            finished = true
+            completion(result)
+        }
         task = networking.stream(request: urlForPartialContent(with: url, offset: 0))
             .responseStream { [weak self] event in
-                guard let self else { return }
+                guard let self, !finished else { return }
                 switch event {
                 case .response:
                     break
                 case let .stream(.success(response)):
                     guard let data = response.data else {
                         self.audioData = Data()
-                        completion(.failure(Mp4RestructureError.unableToRestructureData))
+                        self.cancelProbeTask()
+                        finishOnce(.failure(Mp4RestructureError.unableToRestructureData))
                         return
                     }
                     self.audioData.append(data)
                     do {
-                        let value = try self.mp4Restructure.checkIsOptimized(data: self.audioData)
-                        if let value {
+                        switch try self.mp4Restructure.checkIsOptimized(data: self.audioData) {
+                        case .needMore:
+                            if self.audioData.count >= Self.maximumHeaderProbeBytes {
+                                self.audioData = Data()
+                                self.cancelProbeTask()
+                                finishOnce(.success(nil))
+                            }
+                        case .optimized:
+                            self.audioData = Data()
+                            self.cancelProbeTask()
+                            finishOnce(.success(nil))
+                        case let .needsRestructure(value):
                             guard response.response?.statusCode == 206 else {
                                 StreamingLogger.error("⛔️ mp4 error: no moov before mdat and the stream is not seekable", category: .networking)
-                                completion(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
+                                self.audioData = Data()
+                                self.cancelProbeTask()
+                                finishOnce(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
                                 return
                             }
                             // stop request, fetch moov and restructure
                             self.audioData = Data()
-                            self.task?.cancel()
-                            self.task = nil
+                            self.cancelProbeTask()
                             self.fetchAndRestructureMoovAtom(offset: value.moovOffset) { result in
                                 switch result {
                                 case let .success(value):
                                     let data = value.data
                                     let offset = value.offset
                                     self.dataOptimized = true
-                                    completion(.success(RestructuredData(initialData: data, mdatOffset: offset)))
+                                    finishOnce(.success(RestructuredData(initialData: data, mdatOffset: offset)))
                                 case let .failure(error):
-                                    completion(.failure(Mp4RestructureError.networkError(error)))
+                                    finishOnce(.failure(Mp4RestructureError.networkError(error)))
                                 }
                             }
-                        } else {
-                            self.audioData = Data()
-                            self.task?.cancel()
-                            self.task = nil
-                            completion(.success(nil))
                         }
                     } catch {
-                        completion(.failure(Mp4RestructureError.invalidAtomSize))
+                        self.audioData = Data()
+                        self.cancelProbeTask()
+                        finishOnce(.failure(Mp4RestructureError.invalidAtomSize))
                     }
                 case let .stream(.failure(error)):
-                    completion(.failure(Mp4RestructureError.networkError(error)))
+                    self.audioData = Data()
+                    self.cancelProbeTask()
+                    finishOnce(.failure(Mp4RestructureError.networkError(error)))
                 case .complete:
-                    break
+                    self.audioData = Data()
+                    self.cancelProbeTask()
+                    finishOnce(.success(nil))
                 }
             }
         task?.resume()
+    }
+
+    private func cancelProbeTask() {
+        if let task {
+            task.cancel()
+            networking.remove(task: task)
+        }
+        task = nil
     }
 
     func fetchAndRestructureMoovAtom(offset: Int, completion: @escaping (Result<(data: Data, offset: Int), Error>) -> Void) {

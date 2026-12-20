@@ -6,8 +6,42 @@ import Foundation
 // ZERO JavaScriptCore, ZERO WebKit.
 
 enum YouTubeMusicCipher {
-    static let supportedPlayerID = "6a2b8527"
     static let supportedSTS = 20796
+
+    private static let mediaNRegex = try! NSRegularExpression(pattern: #"(?:^|&)n=([A-Za-z0-9_-]{17,20})(?=&|$)"#)
+    private static let validMediaURLRegex = try! NSRegularExpression(
+        pattern: #"^https://(?:[a-z0-9-]+\.)+googlevideo\.com/videoplayback\?[^"'\s#\\\x00-\x1f\x7f]+$"#,
+        options: .caseInsensitive
+    )
+    private static let xtagsPlainRegex = try! NSRegularExpression(pattern: #"^[a-zA-Z][\w-]*=[^=]"#)
+    private static let aacCodecRegex = try! NSRegularExpression(pattern: #"^mp4a\.40\.(?:2|5|29)$"#)
+    private static let videoCodecRegex = try! NSRegularExpression(pattern: #"^(?:avc[13]|av01|vp0?9|hvc1|hev1)(?:\.[a-z\d]+)*$"#)
+    private static let ageBotRegex = try! NSRegularExpression(
+        pattern: #"verify your age|confirm your age|confirm (?:you['’]re|you are) not a bot|verify (?:that )?you(?:['’]re| are) (?:human|not a robot)|年龄|年齡|机器人|機器人|人机验证|人機驗證"#,
+        options: .caseInsensitive
+    )
+    private static let regionRegex = try! NSRegularExpression(pattern: #"country|region|territor|地区|地區|国家|國家"#, options: .caseInsensitive)
+    private static let notFoundRegex = try! NSRegularExpression(pattern: #"not found|removed|已移除|已删除|已刪除"#, options: .caseInsensitive)
+    private static let noMembershipRegex = try! NSRegularExpression(
+        pattern: #"\bno (?:premium|subscription|membership) (?:is )?required|(?:不需要|无需|無需).{0,12}(?:会员|會員|premium)"#,
+        options: .caseInsensitive
+    )
+    private static let premiumExactRegex = try! NSRegularExpression(pattern: #"^(?:youtube (?:music )?)?premium[.!]?$"#, options: .caseInsensitive)
+    private static let premiumOnlyRegex = try! NSRegularExpression(pattern: #"\bonly (?:available|playable) with (?:a )?(?:youtube (?:music )?)?premium\b"#, options: .caseInsensitive)
+    private static let premiumKeywordRegex = try! NSRegularExpression(
+        pattern: #"\b(?:members?[- ]only|only (?:available )?(?:to|for) (?:\w+ ){0,4}(?:members|subscribers)|(?:premium|subscription|membership) (?:is )?required|requires? (?:a |an )?(?:youtube (?:music )?)?(?:premium|membership|subscription))\b"#,
+        options: .caseInsensitive
+    )
+    private static let premiumZHRegex = try! NSRegularExpression(
+        pattern: #"(?:仅限|僅限|需要|仅供|僅供|只有|必须|必須).{0,18}(?:会员|會員|Premium|订阅者|訂閱者)|(?:会员|會員|Premium)(?:专享|專享|限定|专属|專屬)"#,
+        options: .caseInsensitive
+    )
+    private static let signInRegex = try! NSRegularExpression(pattern: #"sign in|登录|登入"#, options: .caseInsensitive)
+
+    private static func hasMatch(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
 
     // MARK: - Media `n` Parameter Normalization (Player 6a2b8527, STS 20796)
 
@@ -39,8 +73,7 @@ enum YouTubeMusicCipher {
         guard let qIndex = url.firstIndex(of: "?") else { return url }
         let queryStart = url.index(after: qIndex)
         let query = String(url[queryStart...])
-        guard let regex = try? NSRegularExpression(pattern: #"(?:^|&)n=([A-Za-z0-9_-]{17,20})(?=&|$)"#),
-              let match = regex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+        guard let match = mediaNRegex.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
               let fullRange = Range(match.range, in: query),
               let valueRange = Range(match.range(at: 1), in: query) else {
             return url
@@ -193,12 +226,7 @@ enum YouTubeMusicCipher {
 
     static func isValidMediaURL(_ url: String) -> Bool {
         guard url.utf8.count <= 16384 else { return false }
-        guard let regex = try? NSRegularExpression(
-            pattern: #"^https://(?:[a-z0-9-]+\.)+googlevideo\.com/videoplayback\?[^"'\s#\\\x00-\x1f\x7f]+$"#,
-            options: .caseInsensitive
-        ) else { return false }
-        let range = NSRange(url.startIndex..., in: url)
-        guard regex.firstMatch(in: url, range: range) != nil else { return false }
+        guard hasMatch(validMediaURLRegex, in: url) else { return false }
         let afterScheme = url.index(url.startIndex, offsetBy: 8)
         guard let slash = url[afterScheme...].firstIndex(of: "/") else { return false }
         let host = String(url[afterScheme..<slash])
@@ -269,8 +297,7 @@ enum YouTubeMusicCipher {
         guard let str = raw as? String else { return nil }
         if str.isEmpty { return tags }
         guard str.utf8.count <= 1024, let value = str.removingPercentEncoding else { return nil }
-        if let regex = try? NSRegularExpression(pattern: #"^[a-zA-Z][\w-]*=[^=]"#),
-           regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil {
+        if hasMatch(xtagsPlainRegex, in: value) {
             for field in value.split(whereSeparator: { $0 == ":" || $0 == "&" }) {
                 guard let cut = field.firstIndex(of: "="), cut > field.startIndex else { return nil }
                 let name = String(field[..<cut])
@@ -436,14 +463,8 @@ enum YouTubeMusicCipher {
         if !codecParams.isEmpty && (declared.isEmpty || (!extra.isEmpty && extra != declared)) { return nil }
         let names = (declared.isEmpty ? extra : declared).split(separator: ",").map(String.init)
 
-        let aacRegex = try? NSRegularExpression(pattern: #"^mp4a\.40\.(?:2|5|29)$"#)
-        let videoRegex = try? NSRegularExpression(pattern: #"^(?:avc[13]|av01|vp0?9|hvc1|hev1)(?:\.[a-z\d]+)*$"#)
-        func isAAC(_ s: String) -> Bool {
-            aacRegex?.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
-        }
-        func isVideo(_ s: String) -> Bool {
-            videoRegex?.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
-        }
+        func isAAC(_ s: String) -> Bool { hasMatch(aacCodecRegex, in: s) }
+        func isVideo(_ s: String) -> Bool { hasMatch(videoCodecRegex, in: s) }
 
         if muxed {
             if type == "video/mp4" && names.count == 2 && names.contains(where: isVideo) && names.contains(where: isAAC) {
@@ -541,33 +562,28 @@ enum YouTubeMusicCipher {
         let combined = [YouTubeMusicParser.str(status["reason"]), YouTubeMusicParser.label(errorMsg?["reason"]), secondary]
             .filter { !$0.isEmpty }.joined(separator: " ")
 
-        func matches(_ pattern: String, in text: String) -> Bool {
-            (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive))?
-                .firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-        }
-
         if statusName == "AGE_CHECK_REQUIRED" || statusName == "CONTENT_CHECK_REQUIRED"
-            || matches(#"verify your age|confirm your age|confirm (?:you['’]re|you are) not a bot|verify (?:that )?you(?:['’]re| are) (?:human|not a robot)|年龄|年齡|机器人|機器人|人机验证|人機驗證"#, in: combined) {
+            || hasMatch(ageBotRegex, in: combined) {
             return (providerLocalized("需要年龄或人机验证，暂时无法直接播放", "Age or bot verification required"), false, false)
         }
         if statusName == "LOGIN_REQUIRED" {
             return (providerLocalized("需要登录 YouTube Music 账号后播放", "Sign in to YouTube Music to play this track"), true, false)
         }
-        if matches(#"country|region|territor|地区|地區|国家|國家"#, in: combined) {
+        if hasMatch(regionRegex, in: combined) {
             return (providerLocalized("该曲目在当前地区不可用", "This track is not available in your region"), false, false)
         }
-        if matches(#"not found|removed|已移除|已删除|已刪除"#, in: combined) {
+        if hasMatch(notFoundRegex, in: combined) {
             return (providerLocalized("曲目已下架或不存在", "Track not found or removed"), false, false)
         }
-        let noMembership = matches(#"\bno (?:premium|subscription|membership) (?:is )?required|(?:不需要|无需|無需).{0,12}(?:会员|會員|premium)"#, in: combined)
-        let membership = matches(#"^(?:youtube (?:music )?)?premium[.!]?$"#, in: primary.isEmpty ? secondary : primary)
-            || matches(#"\bonly (?:available|playable) with (?:a )?(?:youtube (?:music )?)?premium\b"#, in: combined)
-            || matches(#"\b(?:members?[- ]only|only (?:available )?(?:to|for) (?:\w+ ){0,4}(?:members|subscribers)|(?:premium|subscription|membership) (?:is )?required|requires? (?:a |an )?(?:youtube (?:music )?)?(?:premium|membership|subscription))\b"#, in: combined)
-            || matches(#"(?:仅限|僅限|需要|仅供|僅供|只有|必须|必須).{0,18}(?:会员|會員|Premium|订阅者|訂閱者)|(?:会员|會員|Premium)(?:专享|專享|限定|专属|專屬)"#, in: combined)
+        let noMembership = hasMatch(noMembershipRegex, in: combined)
+        let membership = hasMatch(premiumExactRegex, in: primary.isEmpty ? secondary : primary)
+            || hasMatch(premiumOnlyRegex, in: combined)
+            || hasMatch(premiumKeywordRegex, in: combined)
+            || hasMatch(premiumZHRegex, in: combined)
         if membership && !noMembership {
             return (providerLocalized("需要 YouTube Music Premium 会员", "YouTube Music Premium required"), false, true)
         }
-        if matches(#"sign in|登录|登入"#, in: combined) {
+        if hasMatch(signInRegex, in: combined) {
             return (providerLocalized("需要登录 YouTube Music 账号", "Sign in required"), true, false)
         }
         let fallback = primary.isEmpty ? providerLocalized("该曲目暂无法播放", "This track is currently unplayable") : primary
@@ -630,10 +646,6 @@ enum YouTubeMusicCipher {
                                addVersion: addVersion, addNonce: addNonce)
     }
 
-    private static let rfc3986Unreserved = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
-    )
-
     private static func resolveFormatURL(_ f: [String: Any], media: [String: Any],
                                          signatureTimestamp: Int?, nCache: inout [String: String]) -> ResolvedAddress? {
         if let direct = f["url"] as? String, !direct.isEmpty,
@@ -646,11 +658,11 @@ enum YouTubeMusicCipher {
         let sp = env.sp ?? "signature"
         if let s = env.s {
             guard let decodedSig = mediaSignature(s, signatureTimestamp: signatureTimestamp) else { return nil }
-            let encoded = decodedSig.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? decodedSig
+            let encoded = NativePlatformHTTP.percentEncode(decodedSig)
             return validateURL("\(base)&\(sp)=\(encoded)", format: f, media: media, signatureTimestamp: signatureTimestamp, nCache: &nCache)
         }
         if let sig = env.sig ?? env.signature, isValidSignature(sig) {
-            let encoded = sig.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? sig
+            let encoded = NativePlatformHTTP.percentEncode(sig)
             return validateURL("\(base)&\(sp)=\(encoded)", format: f, media: media, signatureTimestamp: signatureTimestamp, nCache: &nCache)
         }
         return validateURL(base, format: f, media: media, signatureTimestamp: signatureTimestamp, nCache: &nCache)
@@ -691,15 +703,11 @@ enum YouTubeMusicCipher {
             return ExtractionResult(streams: [], playable: [], failureReason: providerLocalized("受 DRM 保护的曲目暂无法直接播放", "DRM-protected content cannot be played"),
                                     hasHighQualityAAC: false, needsWebFallback: false, isLoginRequired: false, isMembershipRequired: false)
         }
-        if !isPremium && ((media["requiresPremium"] as? Bool) == true || (media["isPremiumOnly"] as? Bool) == true) {
-            return ExtractionResult(streams: [], playable: [], failureReason: providerLocalized("需要 YouTube Music Premium 会员", "YouTube Music Premium required"),
-                                    hasHighQualityAAC: false, needsWebFallback: false, isLoginRequired: false, isMembershipRequired: true)
-        }
-
         let adaptive = YouTubeMusicParser.rows(media["adaptiveFormats"] ?? media["adaptive_formats"])
         let regular = YouTubeMusicParser.rows(media["formats"])
 
-        // Detect Premium bonus signal: signed-in response offers itag 141 / AUDIO_QUALITY_HIGH
+        // Compute Premium signal BEFORE checking `requiresPremium` / `isPremiumOnly`
+        // so cold-start `session.premium == nil` never falsely rejects real Premium users.
         let hasHighQualityAAC = isSignedIn && adaptive.contains { f in
             let itag = metric(f["itag"])
             let quality = f["audioQuality"] as? String
@@ -707,6 +715,10 @@ enum YouTubeMusicCipher {
         }
 
         let effectivePremium = isPremium || hasHighQualityAAC
+        if !effectivePremium && ((media["requiresPremium"] as? Bool) == true || (media["isPremiumOnly"] as? Bool) == true) {
+            return ExtractionResult(streams: [], playable: [], failureReason: providerLocalized("需要 YouTube Music Premium 会员", "YouTube Music Premium required"),
+                                    hasHighQualityAAC: hasHighQualityAAC, needsWebFallback: false, isLoginRequired: false, isMembershipRequired: true)
+        }
         let musicVideoType = videoDetails?["musicVideoType"] as? String
         let isPublicVideo = musicVideoType == "MUSIC_VIDEO_TYPE_UGC" || musicVideoType == "MUSIC_VIDEO_TYPE_OMV"
         let allowAudioOnly = audioOnlyGrant(status) != false

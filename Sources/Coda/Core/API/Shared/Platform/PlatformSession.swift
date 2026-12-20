@@ -81,9 +81,7 @@ extension MusicPlatform {
     func account(from session: PlatformProfile) -> UserProfile? {
         let id = PlatformCatalogStore.identifier(provider: provider, kind: "account", value: session.userID)
         let nickname = session.nickname.isEmpty ? "\(provider.name)用户 \(session.userID)" : session.nickname
-        var object: [String: Any] = ["userId": id, "nickname": nickname, "vipType": session.vipType]
-        object["avatarUrl"] = session.avatarURL
-        return try? PlatformCatalogStore.decode(UserProfile.self, object)
+        return UserProfile(userId: id, nickname: nickname, avatarUrl: session.avatarURL, vipType: session.vipType)
     }
 
     func cachedAccount() -> UserProfile? { sessionProfile.flatMap(account(from:)) }

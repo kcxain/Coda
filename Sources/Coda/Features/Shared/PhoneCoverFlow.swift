@@ -1,3 +1,4 @@
+import Combine
 import QuartzCore
 import SwiftUI
 #if os(macOS)
@@ -96,6 +97,35 @@ struct PhoneFlowSongs: Equatable {
     let context: PlayContext?
 }
 
+/// Focused observer for `SettingsManager.shared.wideCoverFlowEnabled` so detail
+/// pages skip populating/caching Cover Flow track arrays when Cover Flow is off.
+@MainActor
+private final class CoverFlowEnabledState: ObservableObject {
+    static let shared = CoverFlowEnabledState()
+    @Published private(set) var enabled: Bool
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        let settings = SettingsManager.shared
+        enabled = settings.wideCoverFlowEnabled
+        cancellable = settings.$wideCoverFlowEnabled
+            .removeDuplicates()
+            .sink { [weak self] next in
+                guard let self, self.enabled != next else { return }
+                self.enabled = next
+                if !next {
+                    #if os(macOS)
+                    PhoneFlowCenter.shared.clear()
+                    #else
+                    if UIDevice.current.userInterfaceIdiom != .phone {
+                        PhoneFlowCenter.shared.clear()
+                    }
+                    #endif
+                }
+            }
+    }
+}
+
 /// The detail pages' songs, by navigation entry.
 @MainActor
 final class PhoneFlowCenter: ObservableObject {
@@ -128,20 +158,39 @@ final class PhoneFlowCenter: ObservableObject {
         if songs[destination]?.tracks != value.tracks || songs[destination]?.cover != value.cover { cards[destination] = nil }
         songs[destination] = value
     }
+
+    func clear() {
+        guard !songs.isEmpty || !cards.isEmpty || !order.isEmpty else { return }
+        order.removeAll()
+        songs.removeAll()
+        cards.removeAll()
+    }
 }
 
 private struct CoverFlowSongsPublisher: ViewModifier {
     let songs: PhoneFlowSongs
     @Environment(\.pushedDestination) private var destination
+    @ObservedObject private var coverFlowState = CoverFlowEnabledState.shared
+
+    private var acceptsCoverFlow: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone || coverFlowState.enabled
+        #else
+        coverFlowState.enabled
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
             .onAppear { publish(songs) }
             .onChange(of: songs, perform: publish)
+            .onChange(of: coverFlowState.enabled) { enabled in
+                if enabled { publish(songs) }
+            }
     }
 
     private func publish(_ songs: PhoneFlowSongs) {
-        guard let destination else { return }
+        guard acceptsCoverFlow, let destination else { return }
         PhoneFlowCenter.shared.publish(songs, for: destination)
     }
 }

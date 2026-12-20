@@ -57,6 +57,11 @@ final class AudioFileStreamProcessor {
         self.outputAudioFormat = outputAudioFormat
     }
 
+    deinit {
+        disposeAudioConverter()
+        closeFileStreamIfNeeded()
+    }
+
     /// Opens the `AudioFileStream`
     ///
     /// - parameter fileHint: An `AudioFileTypeID` value indicating the file type.
@@ -217,7 +222,7 @@ final class AudioFileStreamProcessor {
     }
 
     /// Disposes the `AudioConverter` instance, if any.
-    private func disposeAudioConverter() {
+    func disposeAudioConverter() {
         guard let converter = audioConverter else { return }
         AudioConverterDispose(converter)
         audioConverter = nil
@@ -430,12 +435,11 @@ final class AudioFileStreamProcessor {
         }
 
         if let playingEntry = playerContext.audioPlayingEntry,
-           playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0
+           playingEntry.seekRequest.lock.withLock(body: { playingEntry.seekRequest.requested }),
+           playingEntry.calculatedBitrate() > 0
         {
             fileStreamCallback?(.processSource)
-            if rendererContext.waiting.value {
-                rendererContext.packetsSemaphore.signal()
-            }
+            rendererContext.signalIfWaiting()
             return
         }
 
@@ -490,36 +494,49 @@ final class AudioFileStreamProcessor {
 
             if framesLeftInBuffer == 0 {
                 while true {
+                    var shouldWait = false
+                    var shouldReturn = false
+                    var triggerSeekSource = false
+
                     rendererContext.lock.lock()
                     let bufferContext = rendererContext.bufferContext
                     used = bufferContext.frameUsedCount
                     start = bufferContext.frameStartIndex
                     end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
                     framesLeftInBuffer = bufferContext.totalFrameCount - used
+                    if framesLeftInBuffer == 0 {
+                        let state = playerContext.internalState
+                        if state == .disposed
+                            || state == .pendingNext
+                            || state == .stopped
+                            || state == .error
+                        {
+                            shouldReturn = true
+                        } else if let playingEntry = playerContext.audioPlayingEntry,
+                                  playingEntry.seekRequest.lock.withLock(body: { playingEntry.seekRequest.requested }),
+                                  playingEntry.calculatedBitrate() > 0
+                        {
+                            triggerSeekSource = true
+                            shouldReturn = true
+                        } else {
+                            rendererContext.markWaitingLocked()
+                            shouldWait = true
+                        }
+                    }
                     rendererContext.lock.unlock()
-                    if framesLeftInBuffer > 0 {
+
+                    if triggerSeekSource {
+                        fileStreamCallback?(.processSource)
+                        rendererContext.signalIfWaiting()
+                        return
+                    }
+                    if shouldReturn {
+                        return
+                    }
+                    if !shouldWait {
                         break
                     }
-                    if playerContext.internalState == .disposed
-                        || playerContext.internalState == .pendingNext
-                        || playerContext.internalState == .stopped
-                    {
-                        return
-                    }
-
-                    if let playingEntry = playerContext.audioPlayingEntry,
-                       playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0
-                    {
-                        fileStreamCallback?(.processSource)
-                        if rendererContext.waiting.value {
-                            rendererContext.packetsSemaphore.signal()
-                        }
-                        return
-                    }
-
-                    rendererContext.waiting.write { $0 = true }
                     rendererContext.packetsSemaphore.wait()
-                    rendererContext.waiting.write { $0 = false }
                 }
             }
 

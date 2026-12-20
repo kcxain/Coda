@@ -92,6 +92,11 @@ final class AutoMixDeckTransitionController {
             || activeTransition != nil
     }
 
+    /// True only when a prepared hand-over is waiting to reach its start timestamp.
+    var needsStartMonitoring: Bool {
+        preparedTransition != nil && activeTransition == nil
+    }
+
     private var standbyDeckIndex: Int {
         activeDeckIndex == 0 ? 1 : 0
     }
@@ -125,7 +130,8 @@ final class AutoMixDeckTransitionController {
         let ready = await deck.load(
             source.url, identifier: identifier, startAt: plan.incomingStartTime,
             bufferDuration: source.bufferDuration,
-            startTimeout: source.url.isFileURL ? nil : StreamAttempts.noDataTimeout
+            startTimeout: source.url.isFileURL ? nil : StreamAttempts.noDataTimeout,
+            qualityHint: source.qualityHint
         )
         guard generation == preparationGeneration,
               !Task.isCancelled, activeTransition == nil else { return }
@@ -195,6 +201,8 @@ final class AutoMixDeckTransitionController {
 
     func pauseAll() {
         wantsPlayback = false
+        envelopeTask?.cancel()
+        envelopeTask = nil
         for deck in decks {
             deck.pause()
         }
@@ -223,6 +231,9 @@ final class AutoMixDeckTransitionController {
                     progress: progress
                 )
         )
+        if envelopeTask == nil {
+            runEnvelope(activeTransition)
+        }
     }
 
     func startIfNeeded(wantsPlayback: Bool) {
@@ -308,6 +319,7 @@ final class AutoMixDeckTransitionController {
             @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled,
+                  self.wantsPlayback,
                   let current =
                     self.activeTransition,
                   current.identifier
@@ -342,25 +354,18 @@ final class AutoMixDeckTransitionController {
                     self.decks[
                         current.incomingDeckIndex
                     ]
-                if self.wantsPlayback {
-                    outgoingPlayer.rate =
-                        self.outgoingRate(
-                            for: current,
-                            progress: progress
-                        )
-                    incomingPlayer.rate =
-                        self.incomingRate(
-                            for: current,
-                            progress: progress
-                        )
-                } else {
-                    if outgoingPlayer.rate != 0 {
-                        outgoingPlayer.pause()
-                    }
-                    if incomingPlayer.rate != 0 {
-                        incomingPlayer.pause()
-                    }
-                }
+                outgoingPlayer.updatePlaybackRate(
+                    self.outgoingRate(
+                        for: current,
+                        progress: progress
+                    )
+                )
+                incomingPlayer.updatePlaybackRate(
+                    self.incomingRate(
+                        for: current,
+                        progress: progress
+                    )
+                )
                 self.publishProgressIfNeeded(
                     progress,
                     transition: current
@@ -378,6 +383,9 @@ final class AutoMixDeckTransitionController {
                 try? await Task.sleep(
                     for: .milliseconds(20)
                 )
+            }
+            if !self.wantsPlayback {
+                self.envelopeTask = nil
             }
         }
     }

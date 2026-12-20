@@ -21,12 +21,18 @@ actor BestOfferMemory {
 
     private var offers: [Int: Offer] = [:]
     private let fileURL: URL?
+    private let saveDebounce: Duration
+    private var isDirty = false
+    private var debounceTask: Task<Void, Never>?
+    private var writeTask: Task<Void, Never>?
     private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-source")
 
     /// - Parameter fileURL: nil keeps the answers in memory only (tests).
     init(fileURL: URL? = CodaDirectories.applicationSupport("Playback").appendingPathComponent("best-offers.json"),
+         saveDebounce: Duration = .seconds(6),
          now: Date = Date()) {
         self.fileURL = fileURL
+        self.saveDebounce = saveDebounce
         if let fileURL, let data = try? Data(contentsOf: fileURL),
            let stored = try? JSONDecoder().decode([Int: Offer].self, from: data) {
             offers = stored.filter { now.timeIntervalSince($0.value.checkedAt) < AudioCache.bestLifetime }
@@ -40,7 +46,7 @@ actor BestOfferMemory {
             let oldest = offers.sorted { $0.value.checkedAt < $1.value.checkedAt }.prefix(offers.count - Self.capacity)
             for (id, _) in oldest { offers[id] = nil }
         }
-        save()
+        scheduleSave()
     }
 
     /// The lowest rank (`AudioCache.rank`) a local copy needs to be as good
@@ -53,15 +59,47 @@ actor BestOfferMemory {
 
     func removeAll() {
         offers.removeAll()
-        save()
+        isDirty = true
+        commitSaveNow()
     }
 
-    private func save() {
-        guard let fileURL else { return }
-        do {
-            try JSONEncoder().encode(offers).write(to: fileURL, options: .atomic)
-        } catch {
-            Self.log.error("save best offers error=\(error.localizedDescription, privacy: .public)")
+    /// Flushes any debounced disk write and waits for it to finish.
+    func flush() async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if isDirty {
+            commitSaveNow()
+        }
+        await writeTask?.value
+    }
+
+    private func scheduleSave() {
+        guard fileURL != nil else { return }
+        isDirty = true
+        guard debounceTask == nil else { return }
+        let delay = saveDebounce
+        debounceTask = Task {
+            do { try await Task.sleep(for: delay) }
+            catch { return }
+            self.debounceTask = nil
+            self.commitSaveNow()
+        }
+    }
+
+    private func commitSaveNow() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        guard isDirty, let fileURL else { return }
+        isDirty = false
+        let snapshot = offers
+        let previous = writeTask
+        writeTask = Task.detached(priority: .utility) {
+            await previous?.value
+            do {
+                try JSONEncoder().encode(snapshot).write(to: fileURL, options: .atomic)
+            } catch {
+                Self.log.error("save best offers error=\(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 }

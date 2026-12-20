@@ -8,7 +8,6 @@ struct SongCommentsColumn: View {
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @ObservedObject private var sources = SongCommentSources.shared
     @ObservedObject private var aggregate = AggregateMode.shared
-    @ObservedObject private var accounts = MusicAccountManager.shared
     @FocusState private var isComposing: Bool
     @State private var deleting: SongComment?
     @State private var lastProvider: MusicProvider?
@@ -302,6 +301,9 @@ struct SongCommentsColumn: View {
                 }
                 HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
                     TextField("写下你的感受…", text: $model.draft, axis: .vertical)
+                        #if os(macOS)
+                        .textFieldStyle(.plain)
+                        #endif
                         .font(Theme.Typography.body)
                         .lineLimit(1...4)
                         .focused($isComposing)

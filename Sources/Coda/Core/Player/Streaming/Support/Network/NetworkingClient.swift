@@ -58,31 +58,77 @@ extension URLSessionConfiguration {
 }
 
 final class NetworkingClient {
+    /// Process-wide streaming session shared across all default clients/decks so
+    /// TLS sessions and HTTP/2 connections are reused across track changes instead
+    /// of being torn down and re-handshaken per song. Preserves default system proxy.
+    private final class SharedSession {
+        static let shared = SharedSession()
+
+        let session: URLSession
+        let delegate: NetworkSessionDelegate
+        let networkQueue: DispatchQueue
+
+        private init() {
+            let queue = DispatchQueue(label: "audio.streaming.session.network.queue")
+            let delegate = NetworkSessionDelegate()
+            let delegateQueue = operationQueue(underlyingQueue: queue)
+            let session = URLSession(configuration: .networkingConfiguration,
+                                     delegate: delegate,
+                                     delegateQueue: delegateQueue)
+            self.session = session
+            self.delegate = delegate
+            self.networkQueue = queue
+        }
+    }
+
     let session: URLSession
-    weak var delegate: NetworkSessionDelegate?
+    let sessionDelegate: NetworkSessionDelegate
     let networkQueue: DispatchQueue
+    private let ownsSession: Bool
     private let httpDataSink: ((HTTPAudioDataChunk) -> Void)?
 
     var tasksLock = UnfairLock()
     var tasks = BiMap<URLSessionTask, NetworkDataStream>()
 
-    init(configuration: URLSessionConfiguration = .networkingConfiguration,
-         delegate: NetworkSessionDelegate = NetworkSessionDelegate(),
-         networkQueue: DispatchQueue = DispatchQueue(label: "audio.streaming.session.network.queue"),
+    init(configuration: URLSessionConfiguration? = nil,
+         delegate: NetworkSessionDelegate? = nil,
+         networkQueue: DispatchQueue? = nil,
          httpDataSink: ((HTTPAudioDataChunk) -> Void)? = nil)
     {
         self.httpDataSink = httpDataSink
-        delegate.httpDataSink = httpDataSink
-        let delegateQueue = operationQueue(underlyingQueue: networkQueue)
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
-        self.session = session
-        self.delegate = delegate
-        self.networkQueue = networkQueue
-        delegate.taskProvider = self
+        if configuration == nil && delegate == nil && networkQueue == nil {
+            let shared = SharedSession.shared
+            self.session = shared.session
+            self.sessionDelegate = shared.delegate
+            self.networkQueue = shared.networkQueue
+            self.ownsSession = false
+        } else {
+            let queue = networkQueue ?? DispatchQueue(label: "audio.streaming.session.network.queue")
+            let sessionDelegate = delegate ?? NetworkSessionDelegate()
+            let delegateQueue = operationQueue(underlyingQueue: queue)
+            let session = URLSession(configuration: configuration ?? .networkingConfiguration,
+                                     delegate: sessionDelegate,
+                                     delegateQueue: delegateQueue)
+            self.session = session
+            self.sessionDelegate = sessionDelegate
+            self.networkQueue = queue
+            self.ownsSession = true
+        }
     }
 
     deinit {
-        session.finishTasksAndInvalidate()
+        let activeTasks: [URLSessionTask] = tasksLock.withLock {
+            let current = tasks.leftValues
+            tasks.removeAll()
+            return current
+        }
+        for task in activeTasks {
+            sessionDelegate.unregister(taskIdentifier: task.taskIdentifier)
+            task.cancel()
+        }
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
     }
 
     /// Creates a data stream for the given `URLRequest`
@@ -94,10 +140,13 @@ final class NetworkingClient {
     }
 
     func remove(task: NetworkDataStream) {
-        tasksLock.withLock {
-            if !tasks.isEmpty {
-                tasks[task] = nil
-            }
+        let removedTask: URLSessionTask? = tasksLock.withLock {
+            guard !tasks.isEmpty, let sessionTask = tasks[task] else { return nil }
+            tasks[task] = nil
+            return sessionTask
+        }
+        if let removedTask {
+            sessionDelegate.unregister(taskIdentifier: removedTask.taskIdentifier)
         }
     }
 
@@ -130,6 +179,7 @@ final class NetworkingClient {
         tasksLock.lock(); defer { tasksLock.unlock() }
         guard !stream.isCancelled else { return }
         let task = stream.task(for: request, using: session)
+        sessionDelegate.register(taskIdentifier: task.taskIdentifier, stream: stream, httpDataSink: httpDataSink)
         tasks[stream] = task
     }
 }

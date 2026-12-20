@@ -22,7 +22,12 @@ struct MP4Atom: Equatable, CustomDebugStringConvertible {
 
 struct Mp4OptimizeInfo: Equatable {
     let moovOffset: Int
-    let moovSize: Int
+}
+
+enum Mp4OptimizationState: Equatable {
+    case needMore
+    case optimized
+    case needsRestructure(Mp4OptimizeInfo)
 }
 
 /// These are some atoms, helpful for audio mp4
@@ -36,7 +41,7 @@ enum Atoms {
 
     static var cmov: Int { fourCcToInt("cmov") }
     static var stco: Int { fourCcToInt("stco") }
-    static var co64: Int { fourCcToInt("c064") }
+    static var co64: Int { fourCcToInt("co64") }
 
     static var atomPreampleSize: Int = 8
 
@@ -129,48 +134,83 @@ final class Mp4Restructure {
         return (initialData, mdatOffset)
     }
 
-    /// Returns `nil` if the data is optimized otherwise `Mp4OptimizeInfo`
-    func checkIsOptimized(data: Data) throws -> Mp4OptimizeInfo? {
-        while atomOffset < UInt64(data.count) {
-            var atomSize = try Int(getInteger(data: data, offset: atomOffset) as UInt32)
+    private static let maximumMoovAtomSize = 64 * 1024 * 1024
+
+    /// Inspects top-level MP4 boxes from the beginning of the file to decide
+    /// whether `moov` already precedes `mdat` (`.optimized`), more header bytes
+    /// are needed (`.needMore`), or `mdat` precedes `moov` (`.needsRestructure`).
+    func checkIsOptimized(data: Data) throws -> Mp4OptimizationState {
+        while atomOffset < data.count {
+            guard atomOffset + Atoms.atomPreampleSize <= data.count else {
+                return .needMore
+            }
+            let rawSize = try getInteger(data: data, offset: atomOffset) as UInt32
             let atomType = try Int(getInteger(data: data, offset: atomOffset + 4) as UInt32)
+
+            let atomSize: Int
+            if rawSize == 1 {
+                guard atomOffset + 16 <= data.count else {
+                    return .needMore
+                }
+                let extSize = try getInteger(data: data, offset: atomOffset + 8) as UInt64
+                guard extSize >= 16, extSize <= UInt64(Int.max) else {
+                    throw Mp4RestructureError.invalidAtomSize
+                }
+                atomSize = Int(extSize)
+            } else if rawSize == 0 {
+                // Size 0 means the atom extends to EOF.
+                if ftyp != nil && foundMoov {
+                    return .optimized
+                }
+                throw Mp4RestructureError.invalidAtomSize
+            } else {
+                guard rawSize >= UInt32(Atoms.atomPreampleSize) else {
+                    throw Mp4RestructureError.invalidAtomSize
+                }
+                atomSize = Int(rawSize)
+            }
+
+            let (nextOffset, overflow) = atomOffset.addingReportingOverflow(atomSize)
+            guard !overflow, nextOffset > atomOffset else {
+                throw Mp4RestructureError.invalidAtomSize
+            }
+
             switch atomType {
             case Atoms.ftyp:
-                let ftypData = data[Int(atomOffset) ..< atomSize]
+                guard nextOffset <= data.count else {
+                    return .needMore
+                }
+                let ftypData = Data(data[atomOffset ..< nextOffset])
                 let ftyp = MP4Atom(type: atomType, size: atomSize, offset: atomOffset, data: ftypData)
                 self.ftyp = ftyp
                 atoms.append(ftyp)
             case Atoms.mdat:
-                // ref: https://developer.apple.com/documentation/quicktime-file-format/movie_data_atom
-                // This atom can be quite large, and may exceed 2^32 bytes, in which case the size field will be set to 1, 
-                // and the header will contain a 64-bit extended size field.
-                if atomSize == 1 {
-                    atomSize = Int(try getInteger(data: data, offset: atomOffset + 8) as UInt64)
-                }
                 let mdat = MP4Atom(type: atomType, size: atomSize, offset: atomOffset)
                 atoms.append(mdat)
                 foundMdat = true
+                if ftyp != nil && !foundMoov {
+                    StreamingLogger.debug("🕵️ detected an non-optimized mp4", category: .generic)
+                    return .needsRestructure(Mp4OptimizeInfo(moovOffset: nextOffset))
+                }
             case Atoms.moov:
                 let moov = MP4Atom(type: atomType, size: atomSize, offset: atomOffset)
                 atoms.append(moov)
                 foundMoov = true
+                if ftyp != nil && !foundMdat {
+                    StreamingLogger.debug("🕵️ detected an optimized mp4", category: .generic)
+                    return .optimized
+                }
             default:
+                guard nextOffset <= data.count else {
+                    return .needMore
+                }
                 let atom = MP4Atom(type: atomType, size: atomSize, offset: atomOffset)
                 atoms.append(atom)
             }
-            if ftyp != nil {
-                if foundMoov && !foundMdat {
-                    StreamingLogger.debug("🕵️ detected an optimized mp4", category: .generic)
-                    return nil
-                } else if !foundMoov && foundMdat {
-                    StreamingLogger.debug("🕵️ detected an non-optimized mp4", category: .generic)
-                    let possibleMoovOffset = Int(atomOffset) + atomSize
-                    return Mp4OptimizeInfo(moovOffset: possibleMoovOffset, moovSize: atomSize)
-                }
-            }
-            atomOffset += atomSize
+
+            atomOffset = nextOffset
         }
-        return nil
+        return .needMore
     }
 
     /// logic taken from qt-faststart.c over at ffmpeg
@@ -178,31 +218,53 @@ final class Mp4Restructure {
     private func doRestructureMoov(data: Data) throws -> (Data, Int) {
         var moovAtomSize: Int = 0
         var moovAtomType: Int = 0
-        var originalData = ByteBuffer(data: data)
         var offset: Int = 0
-        // do search for moov within the new data
-        while offset < originalData.length {
-            moovAtomSize = Int(try originalData.getInteger() as UInt32)
-            moovAtomType = Int(try originalData.getInteger() as UInt32)
+        // Search top-level atoms in the tail buffer for `moov`.
+        while offset + Atoms.atomPreampleSize <= data.count {
+            let rawSize = try getInteger(data: data, offset: offset) as UInt32
+            let atomType = try Int(getInteger(data: data, offset: offset + 4) as UInt32)
+            let atomSize: Int
+            if rawSize == 1 {
+                guard offset + 16 <= data.count else {
+                    throw Mp4RestructureError.invalidAtomSize
+                }
+                let extSize = try getInteger(data: data, offset: offset + 8) as UInt64
+                guard extSize >= 16, extSize <= UInt64(Int.max) else {
+                    throw Mp4RestructureError.invalidAtomSize
+                }
+                atomSize = Int(extSize)
+            } else {
+                guard rawSize >= UInt32(Atoms.atomPreampleSize) else {
+                    throw Mp4RestructureError.invalidAtomSize
+                }
+                atomSize = Int(rawSize)
+            }
 
-            if moovAtomType == Atoms.moov {
+            let (nextOffset, overflow) = offset.addingReportingOverflow(atomSize)
+            guard !overflow, nextOffset > offset else {
+                throw Mp4RestructureError.invalidAtomSize
+            }
+
+            if atomType == Atoms.moov {
+                moovAtomSize = atomSize
+                moovAtomType = atomType
                 break
             }
-            offset += moovAtomSize
+            offset = nextOffset
         }
 
         // error if we couldn't find an moov type
-        guard moovAtomType == Atoms.moov else {
+        guard moovAtomType == Atoms.moov,
+              moovAtomSize >= Atoms.atomPreampleSize,
+              moovAtomSize <= Self.maximumMoovAtomSize,
+              offset + moovAtomSize <= data.count else {
             throw Mp4RestructureError.missingMoovAtom
         }
 
-        originalData.offset = offset
-        var moovAtom = ByteBuffer(size: moovAtomSize)
-        let slicedData: Data = try originalData.readBytes(moovAtom.length)
-        moovAtom.writeBytes(slicedData)
+        var moovAtom = ByteBuffer(data: Data(data[offset ..< offset + moovAtomSize]))
         moovAtom.rewind()
 
-        if try Int(moovAtom.getInteger(12) as UInt32) == Atoms.cmov {
+        if moovAtom.length >= 16, try Int(moovAtom.getInteger(12) as UInt32) == Atoms.cmov {
             StreamingLogger.debug("Compressed moov atom not supported", category: .generic)
             throw Mp4RestructureError.compressedAtomNotSupported
         }
@@ -211,7 +273,7 @@ final class Mp4Restructure {
         var atomSize: Int
 
         // crawl through the atom and restructure offsets
-        while moovAtom.bytesAvailable >= 8 {
+        while moovAtom.bytesAvailable >= Atoms.atomPreampleSize {
             let atomHead = moovAtom.offset
             atomType = try Int(moovAtom.getInteger(atomHead + 4) as UInt32)
 
@@ -221,7 +283,7 @@ final class Mp4Restructure {
             }
 
             atomSize = try Int(moovAtom.getInteger(atomHead) as UInt32)
-            if atomSize > moovAtom.bytesAvailable {
+            if atomSize < 16 || atomSize > moovAtom.bytesAvailable {
                 StreamingLogger.debug("aborting due to a bad size on an atom", category: .generic)
                 throw Mp4RestructureError.unableToRestructureData
             }
@@ -236,33 +298,39 @@ final class Mp4Restructure {
             // the next integer determines the `Number of entries`
             // https://developer.apple.com/documentation/quicktime-file-format/chunk_offset_atom/number_of_entries
             let numberOfOffsetEntries = try Int(moovAtom.getInteger() as UInt32)
+            let atomPayloadBytes = atomSize - 16
             if atomType == Atoms.stco {
                 StreamingLogger.debug("🏗️ patching stco atom...", category: .generic)
-                if moovAtom.bytesAvailable < numberOfOffsetEntries * 4 {
+                let (requiredBytes, multOverflow) = numberOfOffsetEntries.multipliedReportingOverflow(by: 4)
+                if multOverflow || requiredBytes > atomPayloadBytes || moovAtom.bytesAvailable < requiredBytes {
                     StreamingLogger.debug("aborting due to bad atom..", category: .generic)
                     throw Mp4RestructureError.unableToRestructureData
                 }
 
                 for _ in 0 ..< numberOfOffsetEntries {
-                    let currentOffset = try Int(moovAtom.getInteger(moovAtom.offset) as UInt32)
+                    let currentOffset = try UInt64(moovAtom.getInteger(moovAtom.offset) as UInt32)
                     // adjust the offset by adding the size of moov atom
-                    let adjustOffset = currentOffset + moovAtomSize
+                    let adjustOffset = currentOffset + UInt64(moovAtomSize)
 
-                    if currentOffset < 0, adjustOffset >= 0 {
+                    if adjustOffset > UInt64(UInt32.max) {
                         throw Mp4RestructureError.unableToRestructureData
                     }
                     moovAtom.put(UInt32(adjustOffset).bigEndian)
                 }
             } else if atomType == Atoms.co64 {
                 StreamingLogger.debug("🏗️ patching co64 atom...", category: .generic)
-                if moovAtom.bytesAvailable < numberOfOffsetEntries * 8 {
+                let (requiredBytes, multOverflow) = numberOfOffsetEntries.multipliedReportingOverflow(by: 8)
+                if multOverflow || requiredBytes > atomPayloadBytes || moovAtom.bytesAvailable < requiredBytes {
                     StreamingLogger.debug("aborting due to bad atom..", category: .generic)
                     throw Mp4RestructureError.unableToRestructureData
                 }
                 for _ in 0 ..< numberOfOffsetEntries {
-                    let currentOffset: Int = try moovAtom.getInteger(moovAtom.offset)
-                    // adjust the offset by adding the size of moov atom
-                    moovAtom.put(currentOffset + moovAtomSize)
+                    let currentOffset: UInt64 = try moovAtom.getInteger(moovAtom.offset)
+                    let (adjustOffset, addOverflow) = currentOffset.addingReportingOverflow(UInt64(moovAtomSize))
+                    if addOverflow {
+                        throw Mp4RestructureError.unableToRestructureData
+                    }
+                    moovAtom.put(adjustOffset.bigEndian)
                 }
             }
         }
@@ -271,10 +339,9 @@ final class Mp4Restructure {
 
     func getInteger<T: FixedWidthInteger>(data: Data, offset: Int) throws -> T {
         let sizeOfInteger = MemoryLayout<T>.size
-        guard sizeOfInteger <= data.count else {
+        guard offset >= 0, offset <= data.count - sizeOfInteger else {
             throw ByteBuffer.Error.eof
         }
-        let _offset = offset + sizeOfInteger
-        return T(data: data[_offset - sizeOfInteger ..< _offset]).bigEndian
+        return T(data: data[offset ..< offset + sizeOfInteger]).bigEndian
     }
 }

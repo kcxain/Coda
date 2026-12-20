@@ -6,9 +6,11 @@ import Foundation
 /// and returns verified Keychain-compatible credentials.
 @MainActor
 final class YouTubeMusicLogin: PlatformQRLogin {
+    private let client: YouTubeMusicClient
     private var activeTask: Task<Confirmed, Error>?
 
-    override init() {
+    init(client: YouTubeMusicClient) {
+        self.client = client
         super.init()
         self.method = .web
     }
@@ -40,9 +42,9 @@ final class YouTubeMusicLogin: PlatformQRLogin {
             )
         }
 
+        let client = self.client
         let task = Task<Confirmed, Error> {
-            let verifier = YouTubeMusicClient(session: session)
-            let (profile, _, visitor) = try await verifier.verifyIdentity(initial: true)
+            let (profile, _, visitor) = try await client.verifyIdentity(initial: true, overrideSession: session)
             try Task.checkCancellation()
             credentials["userid"] = profile.userID
             if let visitor, !visitor.isEmpty {

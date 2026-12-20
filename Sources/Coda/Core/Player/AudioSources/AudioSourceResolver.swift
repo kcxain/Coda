@@ -28,8 +28,6 @@ enum AudioSourceResolver {
 
     /// A platform's own interface.
     static let sourceTimeout: TimeInterval = 10
-    /// Imported scripts load, search and call their own servers in turn.
-    static let importedTimeout: TimeInterval = 25
     /// Qishui fetches and decrypts the whole file before it answers.
     static let qishuiTimeout: TimeInterval = 20
 
@@ -273,23 +271,76 @@ enum QualityRace {
     /// How much earlier than the race around it a nested race ends, so its
     /// best answer arrives while the outer race is still waiting.
     static let nestedLead: TimeInterval = 0.2
-    /// How often a waiting race looks at its deadline, which may be pulled in.
-    static let deadlinePoll: Duration = .milliseconds(100)
 
     /// When a race stops waiting for a better tier. It can be pulled in, never
-    /// pushed out. A race nested in another (the custom sources inside
-    /// playback's race) follows the outer one's, `nestedLead` earlier, so the
-    /// two never wait for each other's window.
+    /// pushed out. A race nested in another follows the outer one's, `nestedLead`
+    /// earlier, so the two never wait for each other's window. Waiters wake
+    /// immediately on `pull(to:)` with zero polling timers.
     final class Deadline: @unchecked Sendable {
+        private final class WakeupBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var sleepTask: Task<Void, Never>?
+            private var done = false
+
+            func attach(continuation: CheckedContinuation<Void, Never>) {
+                lock.lock()
+                if done {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func attach(sleepTask: Task<Void, Never>) {
+                lock.lock()
+                if done {
+                    lock.unlock()
+                    sleepTask.cancel()
+                    return
+                }
+                self.sleepTask = sleepTask
+                lock.unlock()
+            }
+
+            func wake() {
+                lock.lock()
+                guard !done else { lock.unlock(); return }
+                done = true
+                let cont = continuation
+                continuation = nil
+                let task = sleepTask
+                sleepTask = nil
+                lock.unlock()
+                task?.cancel()
+                cont?.resume()
+            }
+        }
+
         private let lock = NSLock()
         private var end: ContinuousClock.Instant
         private let outer: Deadline?
         private let lead: Duration
+        private var waiters: [UUID: @Sendable () -> Void] = [:]
+        private var outerObserverID: UUID?
 
         init(after seconds: TimeInterval, within outer: Deadline? = nil, lead: TimeInterval = QualityRace.nestedLead) {
             end = ContinuousClock.now + .seconds(max(0, seconds))
             self.outer = outer
             self.lead = .seconds(lead)
+            if let outer {
+                outerObserverID = outer.addObserver { [weak self] in
+                    self?.notifyWaiters()
+                }
+            }
+        }
+
+        deinit {
+            if let outer, let id = outerObserverID {
+                outer.removeObserver(id)
+            }
         }
 
         var instant: ContinuousClock.Instant {
@@ -301,9 +352,54 @@ enum QualityRace {
         }
 
         func pull(to instant: ContinuousClock.Instant) {
-            lock.lock()
-            end = min(end, instant)
-            lock.unlock()
+            let callbacks: [@Sendable () -> Void] = lock.withLock {
+                guard instant < end else { return [] }
+                end = instant
+                return Array(waiters.values)
+            }
+            for callback in callbacks { callback() }
+        }
+
+        func waitUntilReached() async {
+            while !Task.isCancelled {
+                let target = instant
+                guard target > ContinuousClock.now else { return }
+                let box = WakeupBox()
+                let waiterID = UUID()
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        box.attach(continuation: continuation)
+                        lock.withLock { waiters[waiterID] = { box.wake() } }
+                        if Task.isCancelled || self.instant < target {
+                            box.wake()
+                            return
+                        }
+                        let sleepTask = Task {
+                            try? await Task.sleep(until: target, clock: .continuous)
+                            box.wake()
+                        }
+                        box.attach(sleepTask: sleepTask)
+                    }
+                } onCancel: {
+                    box.wake()
+                }
+                removeObserver(waiterID)
+            }
+        }
+
+        private func addObserver(_ callback: @escaping @Sendable () -> Void) -> UUID {
+            let id = UUID()
+            lock.withLock { waiters[id] = callback }
+            return id
+        }
+
+        private func removeObserver(_ id: UUID) {
+            lock.withLock { _ = waiters.removeValue(forKey: id) }
+        }
+
+        private func notifyWaiters() {
+            let callbacks = lock.withLock { Array(waiters.values) }
+            for callback in callbacks { callback() }
         }
     }
 
@@ -413,13 +509,7 @@ enum QualityRace {
                 }
             }
             group.addTask {
-                // The deadline may be pulled in while the race waits.
-                let clock = ContinuousClock()
-                while !Task.isCancelled {
-                    let left = deadline.instant - clock.now
-                    if left <= .zero { break }
-                    try? await Task.sleep(for: min(left, QualityRace.deadlinePoll))
-                }
+                await deadline.waitUntilReached()
                 return .windowEnded
             }
             defer { group.cancelAll() }

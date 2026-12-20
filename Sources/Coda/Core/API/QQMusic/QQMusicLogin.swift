@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if os(macOS)
 import AppKit
 #else
@@ -10,18 +11,9 @@ import UIKit
 final class QQMusicQRLogin: PlatformQRLogin {
     private static let qqChannel = Channel(id: "qq", name: "QQ")
     private static let wechatChannel = Channel(id: "wechat", name: "微信")
-
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            completionHandler(nil)
-        }
-    }
+    private static let wxUUIDRegex = try! NSRegularExpression(pattern: #"uuid=([A-Za-z0-9_-]+)""#)
+    private static let wxPollRegex = try! NSRegularExpression(pattern: #"window\.wx_errcode\s*=\s*(\d+);\s*window\.wx_code\s*=\s*'([^']*)'"#)
+    private static let ptuiArgRegex = try! NSRegularExpression(pattern: #"'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)""#)
 
     private struct QQPendingSession {
         let session: URLSession
@@ -41,11 +33,20 @@ final class QQMusicQRLogin: PlatformQRLogin {
     }
 
     private var pending: PendingCode?
-    private let noRedirectDelegate = NoRedirectDelegate()
+    private nonisolated let activeSessionLock = OSAllocatedUnfairLock<URLSession?>(initialState: nil)
 
     override init() {
         super.init()
         channel = Self.qqChannel
+    }
+
+    deinit {
+        let session = activeSessionLock.withLock { current -> URLSession? in
+            let old = current
+            current = nil
+            return old
+        }
+        session?.invalidateAndCancel()
     }
 
     override var methods: [Method] { [.qr, .sms] }
@@ -69,7 +70,13 @@ final class QQMusicQRLogin: PlatformQRLogin {
     override var hasPendingCode: Bool { pending != nil }
 
     override func discardPendingCode() {
-        if case .qq(let sess) = pending {
+        let tracked = activeSessionLock.withLock { current -> URLSession? in
+            let old = current
+            current = nil
+            return old
+        }
+        tracked?.invalidateAndCancel()
+        if case .qq(let sess) = pending, sess.session !== tracked {
             sess.session.invalidateAndCancel()
         }
         pending = nil
@@ -106,7 +113,7 @@ final class QQMusicQRLogin: PlatformQRLogin {
         config.httpCookieStorage = storage
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 20
-        let session = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: NativePlatformHTTP.noRedirectDelegate, delegateQueue: nil)
         return (session, storage)
     }
 
@@ -146,8 +153,7 @@ final class QQMusicQRLogin: PlatformQRLogin {
         pageReq.setValue(QQMusicConstants.chromeUA, forHTTPHeaderField: "User-Agent")
         let (pageData, _) = try await session.data(for: pageReq)
         let pageText = String(decoding: pageData, as: UTF8.self)
-        guard let regex = try? NSRegularExpression(pattern: #"uuid=([A-Za-z0-9_-]+)""#),
-              let match = regex.firstMatch(in: pageText, range: NSRange(pageText.startIndex..., in: pageText)),
+        guard let match = Self.wxUUIDRegex.firstMatch(in: pageText, range: NSRange(pageText.startIndex..., in: pageText)),
               let range = Range(match.range(at: 1), in: pageText) else {
             throw QQMusicRPCError.invalidResponse("获取微信登录二维码失败")
         }
@@ -167,6 +173,10 @@ final class QQMusicQRLogin: PlatformQRLogin {
 
     private func startQQQR() async throws {
         let (session, storage) = makeIsolatedSession()
+        var handedOff = false
+        defer {
+            if !handedOff { session.invalidateAndCancel() }
+        }
         var cookieMap: [String: String] = [:]
 
         let xloginURL = URL(string: "https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=716027609&daid=383&style=33&login_text=%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&pt_3rd_aid=100497308&theme=2&verify_theme=")!
@@ -193,15 +203,20 @@ final class QQMusicQRLogin: PlatformQRLogin {
             ?? storage.cookies(for: qrURL)?.first(where: { $0.name == "qrsig" })?.value
             ?? ""
         guard !qrsig.isEmpty else {
-            session.invalidateAndCancel()
             throw QQMusicRPCError.server("获取 QQ 二维码失败，请检查网络后重试")
         }
         guard let img = Self.platformImage(from: qrData) else {
-            session.invalidateAndCancel()
             throw QQMusicRPCError.invalidResponse("QQ 二维码图片解码失败")
         }
         image = img
+        let previous = activeSessionLock.withLock { current -> URLSession? in
+            let old = current
+            current = session
+            return old
+        }
+        previous?.invalidateAndCancel()
         pending = .qq(.init(session: session, cookieStorage: storage, cookies: cookieMap, qrsig: qrsig))
+        handedOff = true
     }
 
     // MARK: - Polling
@@ -224,8 +239,7 @@ final class QQMusicQRLogin: PlatformQRLogin {
             } catch {
                 return .waiting
             }
-            guard let regex = try? NSRegularExpression(pattern: #"window\.wx_errcode\s*=\s*(\d+);\s*window\.wx_code\s*=\s*'([^']*)'"#),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            guard let match = Self.wxPollRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                   let codeRange = Range(match.range(at: 1), in: text),
                   let tokenRange = Range(match.range(at: 2), in: text) else {
                 return .error("微信登录状态异常")
@@ -305,12 +319,9 @@ final class QQMusicQRLogin: PlatformQRLogin {
               let close = text.lastIndex(of: ")"),
               close > open else { return nil }
         let inner = String(text[text.index(after: open)..<close])
-        guard let regex = try? NSRegularExpression(pattern: #"'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)""#) else {
-            return nil
-        }
         let ns = inner as NSString
         var parts: [String] = []
-        for match in regex.matches(in: inner, range: NSRange(location: 0, length: ns.length)) {
+        for match in ptuiArgRegex.matches(in: inner, range: NSRange(location: 0, length: ns.length)) {
             let raw: String
             if match.range(at: 1).location != NSNotFound {
                 raw = ns.substring(with: match.range(at: 1))

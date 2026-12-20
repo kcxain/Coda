@@ -66,7 +66,12 @@ final class AudioPlayerRenderProcessor: NSObject {
         let used = bufferContext.frameUsedCount
         let start = bufferContext.frameStartIndex
         let end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-        let signal = rendererContext.waiting.value && used < bufferContext.totalFrameCount / 2
+        var shouldSignalWaiting = rendererContext.takeWaitingSignalLocked(when: used < bufferContext.totalFrameCount / 2)
+        defer {
+            if shouldSignalWaiting {
+                rendererContext.packetsSemaphore.signal()
+            }
+        }
 
         if let playingEntry = playingEntry {
             playingEntry.lock.lock()
@@ -124,6 +129,11 @@ final class AudioPlayerRenderProcessor: NSObject {
                 rendererContext.lock.lock()
                 bufferContext.frameStartIndex = (bufferContext.frameStartIndex + totalFramesCopied) % bufferContext.totalFrameCount
                 bufferContext.frameUsedCount -= totalFramesCopied
+                if !shouldSignalWaiting {
+                    shouldSignalWaiting = rendererContext.takeWaitingSignalLocked(
+                        when: bufferContext.frameUsedCount < bufferContext.totalFrameCount / 2
+                    )
+                }
                 rendererContext.lock.unlock()
 
             } else {
@@ -162,6 +172,11 @@ final class AudioPlayerRenderProcessor: NSObject {
                 rendererContext.lock.lock()
                 bufferContext.frameStartIndex = (bufferContext.frameStartIndex + totalFramesCopied) % bufferContext.totalFrameCount
                 bufferContext.frameUsedCount -= totalFramesCopied
+                if !shouldSignalWaiting {
+                    shouldSignalWaiting = rendererContext.takeWaitingSignalLocked(
+                        when: bufferContext.frameUsedCount < bufferContext.totalFrameCount / 2
+                    )
+                }
                 rendererContext.lock.unlock()
             }
 
@@ -207,11 +222,11 @@ final class AudioPlayerRenderProcessor: NSObject {
         let lastFramePlayed = currentPlayingEntry.framesState.played == currentPlayingEntry.framesState.lastFrameQueued
 
         currentPlayingEntry.lock.unlock()
-        if signal || lastFramePlayed {
+        if lastFramePlayed {
             playerContext.entriesLock.lock()
             let entry = playerContext.audioPlayingEntry
             playerContext.entriesLock.unlock()
-            if lastFramePlayed, playingEntry === entry {
+            if playingEntry === entry {
                 audioFinishedPlaying?(playingEntry)
 
                 while extraFramesPlayedNotAssigned > 0 {
@@ -243,8 +258,8 @@ final class AudioPlayerRenderProcessor: NSObject {
                     }
                 }
             }
-            if rendererContext.waiting.value {
-                rendererContext.packetsSemaphore.signal()
+            if !shouldSignalWaiting {
+                rendererContext.signalIfWaiting()
             }
         }
 

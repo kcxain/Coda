@@ -452,6 +452,7 @@ struct AddToPlaylistContent: View {
     }
 
     /// Checks each platform's playlists for the song, its own platform first.
+    /// Reads local snapshots first, then queries remote details with bounded concurrency.
     private func loadMembership() async {
         included = []
         let scope = account.offlineScope
@@ -460,17 +461,49 @@ struct AddToPlaylistContent: View {
             let lists = account.createdPlaylists(on: platform)
             guard platform == provider || platform.supportsFavoriteChanges || !lists.isEmpty,
                   let target = await target(on: platform) else { continue }
-            guard platform.supports(.playlistTrackAddition) else { continue }
-            for playlist in lists {
-                guard !Task.isCancelled, account.offlineScope == scope else { return }
-                if let scope, let snapshot = await PlaylistSnapshotStore.shared.load(id: playlist.id, scope: scope),
-                   snapshot.detail.trackIds.contains(where: { $0.id == target.id }) {
-                    included.insert(playlist.id)
-                }
-                if let detail = try? await MusicLibrary.playlistDetail(id: playlist.id).playlist {
+            guard platform.supports(.playlistTrackAddition), !lists.isEmpty else { continue }
+
+            // Seed from local snapshots immediately so known memberships show up without waiting on the network.
+            if let scope {
+                for playlist in lists {
                     guard !Task.isCancelled, account.offlineScope == scope else { return }
-                    if detail.trackIds.contains(where: { $0.id == target.id }) { included.insert(playlist.id) }
-                    else { included.remove(playlist.id) }
+                    if let snapshot = await PlaylistSnapshotStore.shared.load(id: playlist.id, scope: scope),
+                       snapshot.detail.trackIds.contains(where: { $0.id == target.id }) {
+                        included.insert(playlist.id)
+                    }
+                }
+            }
+
+            let targetID = target.id
+            let maxConcurrency = 4
+            await withTaskGroup(of: (Int, Bool?).self) { group in
+                var iterator = lists.makeIterator()
+                for _ in 0..<min(maxConcurrency, lists.count) {
+                    guard let playlist = iterator.next() else { break }
+                    let playlistID = playlist.id
+                    group.addTask {
+                        guard !Task.isCancelled else { return (playlistID, nil) }
+                        guard let detail = try? await MusicLibrary.playlistDetail(id: playlistID).playlist else {
+                            return (playlistID, nil)
+                        }
+                        return (playlistID, detail.trackIds.contains(where: { $0.id == targetID }))
+                    }
+                }
+                while let (playlistID, contains) = await group.next() {
+                    if !Task.isCancelled, account.offlineScope == scope, let contains {
+                        if contains { included.insert(playlistID) }
+                        else { included.remove(playlistID) }
+                    }
+                    if !Task.isCancelled, account.offlineScope == scope, let next = iterator.next() {
+                        let nextID = next.id
+                        group.addTask {
+                            guard !Task.isCancelled else { return (nextID, nil) }
+                            guard let detail = try? await MusicLibrary.playlistDetail(id: nextID).playlist else {
+                                return (nextID, nil)
+                            }
+                            return (nextID, detail.trackIds.contains(where: { $0.id == targetID }))
+                        }
+                    }
                 }
             }
         }
@@ -522,7 +555,12 @@ private struct PlaylistControlSurface<S: Shape>: ViewModifier {
         if isPlayerPanel {
             content.background(playerFill, in: shape)
         } else {
+            #if os(macOS)
+            // Never use interactive glass inside macOS Button labels.
+            content.compatGlass(interactive: false, in: shape)
+            #else
             content.compatGlass(interactive: interactive, in: shape)
+            #endif
         }
     }
 }

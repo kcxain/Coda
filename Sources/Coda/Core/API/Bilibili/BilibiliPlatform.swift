@@ -6,18 +6,8 @@ import Foundation
 final class BilibiliPlatform: MusicPlatform {
     static let shared = BilibiliPlatform()
 
-    private final class FingerprintBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: String?
-        var current: String? {
-            get { lock.withLock { value } }
-            set { lock.withLock { value = newValue } }
-        }
-    }
-
-    private let client = BilibiliClient()
-    private let fingerprintBox = FingerprintBox()
-    private var credentials: [String: String] = [:]
+    private let sessionStore = BilibiliSessionStore()
+    private let client: BilibiliClient
     private var profile: PlatformProfile?
     private var feedRevision = 1
     private var fmPage = 1
@@ -25,9 +15,11 @@ final class BilibiliPlatform: MusicPlatform {
     nonisolated let descriptor: PlatformDescriptor
 
     private var store: PlatformCatalogStore { .shared }
+    private var credentials: [String: String] { sessionStore.credentials }
 
     private init() {
-        let box = fingerprintBox
+        let sessionStore = self.sessionStore
+        self.client = BilibiliClient(sessionStore: sessionStore)
         let endpoints: [MusicServiceFeature: PlatformEndpoint] = [
             .login: .init("/x/passport-login/web/qrcode/generate"),
             .profile: .init("/x/web-interface/nav"),
@@ -87,7 +79,7 @@ final class BilibiliPlatform: MusicPlatform {
             homeContinuousMix: .personalFM,
             namesOwnQualityTiers: true,
             commentsNeedLogin: false,
-            sessionFingerprint: { box.current }
+            sessionFingerprint: { sessionStore.fingerprint }
         )
     }
 
@@ -122,10 +114,6 @@ final class BilibiliPlatform: MusicPlatform {
         return result
     }
 
-    private func syncClientSession() async {
-        await client.setSession(credentials.isEmpty ? nil : credentials)
-    }
-
     private func requireUserID() throws -> String {
         let uid = activeUserID
         guard !uid.isEmpty else { throw BilibiliError.authRequired("请先登录哔哩哔哩") }
@@ -135,7 +123,7 @@ final class BilibiliPlatform: MusicPlatform {
     // MARK: - PlatformSession
 
     var hasSession: Bool {
-        credentials["SESSDATA"] != nil && credentials["bili_jct"] != nil
+        sessionStore.hasCredentials
     }
 
     func sessionUserID(among saved: [MusicAccount]) -> String {
@@ -145,7 +133,8 @@ final class BilibiliPlatform: MusicPlatform {
     }
 
     var activeUserID: String {
-        credentials["userid"] ?? credentials["DedeUserID"] ?? profile?.userID ?? ""
+        let creds = credentials
+        return creds["userid"] ?? creds["DedeUserID"] ?? profile?.userID ?? ""
     }
 
     var sessionCredentials: [String: String] { credentials }
@@ -153,24 +142,19 @@ final class BilibiliPlatform: MusicPlatform {
 
     func restoreSession(_ account: MusicAccount) throws {
         let cleaned = try Self.sanitizedCredentials(account.credentials, fallbackUserID: account.userID)
-        credentials = cleaned
-        fingerprintBox.current = Self.computeFingerprint(cleaned)
+        sessionStore.update(credentials: cleaned, fingerprint: Self.computeFingerprint(cleaned))
         profile = PlatformProfile(userID: cleaned["userid"] ?? account.userID, nickname: account.nickname, avatarURL: account.avatarURL)
-        Task { await client.setSession(cleaned) }
     }
 
     func adoptRenewedSession(_ renewed: [String: String]) {
         guard hasSession, !renewed.isEmpty, renewed != credentials else { return }
         guard let cleaned = try? Self.sanitizedCredentials(renewed, fallbackUserID: activeUserID) else { return }
-        credentials = cleaned
-        Task { await client.setSession(cleaned) }
+        sessionStore.update(credentials: cleaned, fingerprint: Self.computeFingerprint(cleaned))
     }
 
     func clearSession() throws {
-        credentials = [:]
-        fingerprintBox.current = nil
+        sessionStore.update(credentials: [:], fingerprint: nil)
         profile = nil
-        Task { await client.setSession(nil) }
     }
 
     func clearTransientCache() {
@@ -183,7 +167,6 @@ final class BilibiliPlatform: MusicPlatform {
 
     func refreshSessionProfile() async -> Bool {
         guard hasSession else { return false }
-        await syncClientSession()
         guard let inspected = try? await client.inspectAccount(credentials: credentials) else { return false }
         let changed = inspected.profile != profile
         profile = inspected.profile
@@ -255,7 +238,6 @@ extension BilibiliPlatform: PlatformSongCatalog {
     }
 
     func songDetails(ids: [Int]) async throws -> SongDetailPage {
-        await syncClientSession()
         var songs = try ids.map { try store.song($0) }
         for index in songs.indices where songs[index].name.isEmpty {
             if let (bvid, cid) = try? BilibiliModels.identity(of: songs[index]),
@@ -265,6 +247,40 @@ extension BilibiliPlatform: PlatformSongCatalog {
             }
         }
         return .init(songs: try store.tracks(songs), privileges: nil)
+    }
+}
+
+// MARK: - PlatformPlaybackResume
+
+extension BilibiliPlatform: PlatformPlaybackResume {
+    private func resolveTrackIdentity(_ trackID: Int) -> (bvid: String, cid: Int, aid: Int?)? {
+        let song = (try? store.song(trackID)) ?? store.catalog.songs[trackID]
+        guard let song, song.source == .bilibili,
+              let (bvid, cidStr) = try? BilibiliModels.identity(of: song),
+              let cid = Int(cidStr), cid > 0 else { return nil }
+        let aid = song.reference.pluginData?["aid"]?.string.flatMap(Int.init)
+        return (bvid, cid, aid)
+    }
+
+    func remoteResumePosition(for trackID: Int) async -> TimeInterval? {
+        guard hasSession, let identity = resolveTrackIdentity(trackID) else { return nil }
+        return await client.playerResumeTime(bvid: identity.bvid, cid: identity.cid)
+    }
+
+    func reportPlaybackProgress(trackID: Int, position: TimeInterval, duration: TimeInterval, finished: Bool) async {
+        guard hasSession, let identity = resolveTrackIdentity(trackID) else { return }
+        let clamped = max(0, position.isFinite ? position : 0)
+        let seconds = (duration.isFinite && duration > 0)
+            ? min(Int(clamped.rounded()), Int(duration.rounded()))
+            : Int(clamped.rounded())
+        let playedTime = finished ? -1 : seconds
+        await client.reportHeartbeat(
+            aid: identity.aid,
+            bvid: identity.bvid,
+            cid: identity.cid,
+            playedTime: playedTime,
+            realtime: seconds
+        )
     }
 }
 
@@ -292,7 +308,6 @@ extension BilibiliPlatform: PlatformPlayback, PlatformAudioQualities {
     }
 
     func qualityOptions(for song: ProviderSong, id: Int) async throws -> [AudioQualityOption] {
-        await syncClientSession()
         let (bvid, cid) = try BilibiliModels.identity(of: song)
         let expectedMS = song.duration > 0 ? Int((song.duration * 1000).rounded()) : nil
         let streams = try await client.dashStreams(bvid: bvid, cid: cid, expectedDurationMS: expectedMS)
@@ -315,7 +330,6 @@ extension BilibiliPlatform: PlatformPlayback, PlatformAudioQualities {
     }
 
     func stream(for song: ProviderSong, quality: ProviderAudioQuality, level: String, single: Bool) async throws -> PlatformStream {
-        await syncClientSession()
         do {
             let (bvid, cid) = try BilibiliModels.identity(of: song)
             let aid = song.reference.pluginData?["aid"]?.string
@@ -352,46 +366,52 @@ extension BilibiliPlatform: PlatformPlayback, PlatformAudioQualities {
 // MARK: - PlatformSearching & PlatformSearchKeywords
 
 extension BilibiliPlatform: PlatformSearching, PlatformSearchKeywords {
+    private static let favoriteIDRegex = try! NSRegularExpression(
+        pattern: #"(?:favlist\?[^#\s]*fid=|^fid[:：])([1-9]\d*)"#,
+        options: .caseInsensitive
+    )
+    private static let directReferenceRegex = try! NSRegularExpression(
+        pattern: #"(?:^|\s)(?:BV[\da-z]{10}\b|av[1-9]\d*\b|fid[:：]|(?:https?://)?(?:b23\.tv|bili2233\.cn|(?:www\.|m\.)?bilibili\.com)/)"#,
+        options: .caseInsensitive
+    )
+    private static let shortLinkRegex = try! NSRegularExpression(
+        pattern: #"(?:^|\s)(?:https?://)?(b23\.tv|bili2233\.cn)/([\w-]{2,32})(?=[?\s#]|$)"#,
+        options: .caseInsensitive
+    )
+    private static let videoRefRegex = try! NSRegularExpression(
+        pattern: #"(?:^|\s)(?:https?://(?:(?:www|m)\.)?bilibili\.com/video/)?(BV[\da-z]{10}|av[1-9]\d{0,17})(?=\b|$)([^\s]*)"#,
+        options: .caseInsensitive
+    )
+    private static let pageParamRegex = try! NSRegularExpression(pattern: #"[?&]p=(\d+)"#)
+    private static let allSitePrefixRegex = try! NSRegularExpression(pattern: #"^(?:全站|all)[:：]"#, options: .caseInsensitive)
+    private static let sitePrefixStripRegex = try! NSRegularExpression(pattern: #"^(?:音乐|全站|music|all)[:：]\s*"#, options: .caseInsensitive)
+
     private static func extractFavoriteID(_ input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"(?:favlist\?[^#\s]*fid=|^fid[:：])([1-9]\d*)"#, options: .caseInsensitive) else {
-            return nil
-        }
         let ns = trimmed as NSString
-        guard let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = favoriteIDRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else { return nil }
         return ns.substring(with: m.range(at: 1))
     }
 
     private static func isDirectReference(_ input: String) -> Bool {
-        input.range(
-            of: #"(?:^|\s)(?:BV[\da-z]{10}\b|av[1-9]\d*\b|fid[:：]|(?:https?://)?(?:b23\.tv|bili2233\.cn|(?:www\.|m\.)?bilibili\.com)/)"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil
+        let ns = input as NSString
+        return directReferenceRegex.firstMatch(in: input, range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     private func tryImportVideo(_ input: String) async throws -> (row: JSONValue, songs: [ProviderSong])? {
         var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
         var shortPage: Int? = nil
 
-        if let shortRegex = try? NSRegularExpression(
-            pattern: #"(?:^|\s)(?:https?://)?(b23\.tv|bili2233\.cn)/([\w-]{2,32})(?=[?\s#]|$)"#,
-            options: .caseInsensitive
-        ) {
-            let ns = raw as NSString
-            if let match = shortRegex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) {
-                let host = ns.substring(with: match.range(at: 1)).lowercased()
-                let code = ns.substring(with: match.range(at: 2))
-                shortPage = Self.extractPageParam(raw)
-                raw = try await client.resolveShortLink("https://\(host)/\(code)")
-            }
+        let rawNS = raw as NSString
+        if let match = Self.shortLinkRegex.firstMatch(in: raw, range: NSRange(location: 0, length: rawNS.length)) {
+            let host = rawNS.substring(with: match.range(at: 1)).lowercased()
+            let code = rawNS.substring(with: match.range(at: 2))
+            shortPage = Self.extractPageParam(raw)
+            raw = try await client.resolveShortLink("https://\(host)/\(code)")
         }
 
-        guard let refRegex = try? NSRegularExpression(
-            pattern: #"(?:^|\s)(?:https?://(?:(?:www|m)\.)?bilibili\.com/video/)?(BV[\da-z]{10}|av[1-9]\d{0,17})(?=\b|$)([^\s]*)"#,
-            options: .caseInsensitive
-        ) else { return nil }
         let ns = raw as NSString
-        guard let match = refRegex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let match = Self.videoRefRegex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else { return nil }
 
         let token = ns.substring(with: match.range(at: 1))
         let tail = ns.substring(with: match.range(at: 2))
@@ -412,9 +432,8 @@ extension BilibiliPlatform: PlatformSearching, PlatformSearchKeywords {
     }
 
     private static func extractPageParam(_ text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"[?&]p=(\d+)"#) else { return nil }
         let ns = text as NSString
-        guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = pageParamRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
         return Int(ns.substring(with: m.range(at: 1)))
     }
 
@@ -424,34 +443,85 @@ extension BilibiliPlatform: PlatformSearching, PlatformSearchKeywords {
         expand: Bool = false,
         known: Set<String> = []
     ) async throws -> [ProviderSong] {
-        var result: [ProviderSong] = []
-        var seen = Set<String>()
+        guard !rows.isEmpty else { return [] }
+        // 1. Batch-hydrate missing CIDs via `article/cards` (chunked by 50) to eliminate N+1 videoView RPCs.
+        let needsCards = rows.contains { row in
+            BilibiliValidators.bv(row["bvid"]?.string ?? row["bv_id"]?.string) != nil
+                && BilibiliValidators.numberID(row["aid"] ?? row["id"]) != nil
+                && BilibiliValidators.numberID(row["cid"] ?? row["ugc"]?["first_cid"]) == nil
+        }
+        let hydratedRows: [JSONValue]
+        if needsCards, let cards = try? await client.videoCards(hits: rows) {
+            hydratedRows = cards
+        } else {
+            hydratedRows = rows
+        }
+
+        // 2. Partition into synchronously-resolvable single-P tracks vs rows needing full `videoView`.
+        var slots: [[ProviderSong]] = Array(repeating: [], count: hydratedRows.count)
+        var pendingViews: [(index: Int, bvid: String)] = []
         var missingCIDLookups = 0
 
-        for row in rows {
+        for (index, row) in hydratedRows.enumerated() {
             guard let bvid = BilibiliValidators.bv(row["bvid"]?.string ?? row["bv_id"]?.string) else { continue }
             let cid = BilibiliValidators.numberID(row["cid"] ?? row["ugc"]?["first_cid"])
             let multi = max(row["videos"]?.int ?? 0, row["page"]?.int ?? 0) > 1
             let duration = BilibiliValidators.parseDurationSeconds(row["duration"])
 
-            let resolved: [ProviderSong]
             if cid != nil && !multi && (row["videos"] != nil || row["page"] != nil || duration <= 1200) {
-                resolved = BilibiliModels.track(row: row, known: known).map { [$0] } ?? []
+                if let song = BilibiliModels.track(row: row, known: known) {
+                    slots[index] = [song]
+                }
             } else {
                 if searchMode && cid == nil {
                     missingCIDLookups += 1
                     if missingCIDLookups > 2 { continue }
                 }
-                do {
-                    let full = try await client.videoView(bvid: bvid)
-                    let parts = BilibiliModels.parts(of: full)
-                    resolved = expand ? parts : Array(parts.prefix(1))
-                } catch let error as BilibiliError where error.isNotFound {
-                    resolved = []
+                pendingViews.append((index, bvid))
+            }
+        }
+
+        // 3. Hydrate remaining multi-P / missing-CID rows with bounded concurrency (max 4).
+        if !pendingViews.isEmpty {
+            let client = self.client
+            let maxConcurrency = 4
+            try await withThrowingTaskGroup(of: (Int, [ProviderSong]).self) { group in
+                var iterator = pendingViews.makeIterator()
+                for _ in 0..<min(maxConcurrency, pendingViews.count) {
+                    if let next = iterator.next() {
+                        group.addTask {
+                            do {
+                                let full = try await client.videoView(bvid: next.bvid)
+                                let parts = BilibiliModels.parts(of: full)
+                                return (next.index, expand ? parts : Array(parts.prefix(1)))
+                            } catch let error as BilibiliError where error.isNotFound {
+                                return (next.index, [])
+                            }
+                        }
+                    }
+                }
+                while let (index, songs) = try await group.next() {
+                    slots[index] = songs
+                    if let next = iterator.next() {
+                        group.addTask {
+                            do {
+                                let full = try await client.videoView(bvid: next.bvid)
+                                let parts = BilibiliModels.parts(of: full)
+                                return (next.index, expand ? parts : Array(parts.prefix(1)))
+                            } catch let error as BilibiliError where error.isNotFound {
+                                return (next.index, [])
+                            }
+                        }
+                    }
                 }
             }
+        }
 
-            for song in resolved where seen.insert(song.platformHandle).inserted {
+        var result: [ProviderSong] = []
+        result.reserveCapacity(hydratedRows.count)
+        var seen = Set<String>()
+        for batch in slots {
+            for song in batch where seen.insert(song.platformHandle).inserted {
                 result.append(song)
             }
         }
@@ -465,45 +535,57 @@ extension BilibiliPlatform: PlatformSearching, PlatformSearchKeywords {
         isArtist: Bool
     ) async throws -> (rows: [JSONValue], total: Int, known: Set<String>) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let allSite = trimmed.range(of: #"^(?:全站|all)[:：]"#, options: [.regularExpression, .caseInsensitive]) != nil
-        let keyword = trimmed.replacingOccurrences(
-            of: #"^(?:音乐|全站|music|all)[:：]\s*"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
+        let trimNS = trimmed as NSString
+        let allSite = Self.allSitePrefixRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: trimNS.length)) != nil
+        let keyword = Self.sitePrefixStripRegex.stringByReplacingMatches(
+            in: trimmed,
+            range: NSRange(location: 0, length: trimNS.length),
+            withTemplate: ""
         ).trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !keyword.isEmpty, limit > 0 else { return ([], 0, []) }
-        let pageSize = 20
-        let page = (offset / pageSize) + 1
-        let data = try await client.searchType(
-            keyword: keyword,
-            page: page,
-            searchType: isArtist ? "bili_user" : "video",
-            musicOnly: !allSite
-        )
-        let hits = Array(BilibiliModels.objectList(data["result"]).prefix(pageSize))
-        let enriched = isArtist ? hits : try await client.videoCards(hits: hits)
-
+        let pageSize = min(max(limit, 20), 50)
+        var page = (max(0, offset) / pageSize) + 1
+        var start = max(0, offset) % pageSize
+        var collected: [JSONValue] = []
+        var total = 0
         var known = Set<String>()
-        if !isArtist {
-            for row in enriched {
-                let title = row["title"]?.string ?? ""
-                guard (title.contains("《") || title.contains("「")), row["videos"]?.int == 1,
-                      let song = BilibiliModels.track(row: row),
-                      let singer = song.reference.pluginData?["singer"]?.string, !singer.isEmpty,
-                      song.reference.pluginData?["anthology"]?.bool != true else { continue }
-                known.insert(BilibiliTitleParser.creditKey(name: song.name, singer: singer))
+
+        for _ in 0..<3 where collected.count < limit {
+            let data = try await client.searchType(
+                keyword: keyword,
+                page: page,
+                pageSize: pageSize,
+                searchType: isArtist ? "bili_user" : "video",
+                musicOnly: !allSite
+            )
+            let hits = Array(BilibiliModels.objectList(data["result"]).prefix(pageSize))
+            let enriched = isArtist ? hits : try await client.videoCards(hits: hits)
+
+            if !isArtist {
+                for row in enriched {
+                    if let key = BilibiliModels.knownCreditKey(row: row) {
+                        known.insert(key)
+                    }
+                }
             }
+
+            if total == 0 {
+                total = data["numResults"]?.int ?? enriched.count
+            }
+            if start < enriched.count {
+                let remaining = limit - collected.count
+                collected.append(contentsOf: enriched[start..<min(start + remaining, enriched.count)])
+            }
+            if hits.count < pageSize || offset + collected.count >= total { break }
+            start = 0
+            page += 1
         }
 
-        let start = offset % pageSize
-        let slice = start < enriched.count ? Array(enriched[start..<min(start + limit, enriched.count)]) : []
-        let total = data["numResults"]?.int ?? enriched.count
-        return (slice, total, known)
+        return (collected, total, known)
     }
 
     func search(_ keyword: String, kind: SearchKind, limit: Int, offset: Int) async throws -> SearchPage {
-        await syncClientSession()
         let ticket = MusicProviderContext.shared.ticket
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, limit > 0 else {
@@ -792,12 +874,16 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
         return (first.info, cover, items)
     }
 
+    private func collectedFavoriteFoldersOptional(uid: String) async -> [JSONValue] {
+        (try? await collectedFavoriteFolders(uid: uid)) ?? []
+    }
+
     func userPlaylists() async throws -> [PlaylistSummary] {
-        await syncClientSession()
         let ticket = MusicProviderContext.shared.ticket
         let uid = try requireUserID()
-        let created = try await ownFavoriteFolders()
-        let saved = (try? await collectedFavoriteFolders(uid: uid)) ?? []
+        async let createdTask = ownFavoriteFolders()
+        async let savedTask = collectedFavoriteFoldersOptional(uid: uid)
+        let (created, saved) = (try await createdTask, await savedTask)
 
         // list-all often omits custom covers; hydrate from paginated created/list.
         var coverByID: [String: URL] = [:]
@@ -845,7 +931,6 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func likedSongs() async throws -> [Track] {
-        await syncClientSession()
         let created = try await ownFavoriteFolders()
         guard let defaultRow = created.first(where: { row in
             guard let attr = row["attr"]?.int else { return false }
@@ -862,7 +947,6 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func playlistCover(id: Int) async throws -> String? {
-        await syncClientSession()
         let item = try store.catalogPlaylist(id)
         if let cover = item.coverURL?.absoluteString, !cover.isEmpty { return cover }
         let handle = BilibiliModels.playlistHandle(of: item)
@@ -875,7 +959,6 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func loadPlaylist(_ item: ProviderPlaylist, id: Int) async throws -> PlatformPlaylistContent {
-        await syncClientSession()
         let handle = BilibiliModels.playlistHandle(of: item)
 
         if handle.hasPrefix("chart:") {
@@ -970,13 +1053,11 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func setLiked(_ song: ProviderSong, liked: Bool) async throws {
-        await syncClientSession()
         let defaultFolder = try await findOwnedFolder(id: nil)
         try await mutateFavoriteFolder(folderRow: defaultFolder, songs: [song], adding: liked)
     }
 
     func createPlaylist(name: String, isPrivate: Bool) async throws -> Int {
-        await syncClientSession()
         let result = try await client.post("v3/fav/folder/add", form: [
             "title": name.trimmingCharacters(in: .whitespacesAndNewlines),
             "privacy": isPrivate ? "1" : "0",
@@ -992,7 +1073,6 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func deletePlaylist(id: Int) async throws {
-        await syncClientSession()
         let row = try await findOwnedFolder(id: id)
         guard let attr = row["attr"]?.int, (attr & 2) != 0,
               let mediaID = BilibiliValidators.numberID(row["id"]) else {
@@ -1004,7 +1084,6 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
     }
 
     func renamePlaylist(id: Int, name: String) async throws -> String {
-        await syncClientSession()
         let row = try await findOwnedFolder(id: id)
         guard let attr = row["attr"]?.int, (attr & 2) != 0,
               let mediaID = BilibiliValidators.numberID(row["id"]) else {
@@ -1023,11 +1102,13 @@ extension BilibiliPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylis
         await client.invalidate(group: "fav")
         SidebarResources.libraryChanged()
         let title = BilibiliValidators.cleanText(saved["title"])
-        return title.isEmpty ? trimmed : title
+        let finalTitle = title.isEmpty ? trimmed : title
+        store.catalog.playlists[id]?.name = finalTitle
+        store.persist()
+        return finalTitle
     }
 
     func updatePlaylistTracks(id: Int, trackIDs: [Int], adding: Bool) async throws {
-        await syncClientSession()
         let folder = try await findOwnedFolder(id: id)
         let songs = try trackIDs.map { try store.song($0) }
         try await mutateFavoriteFolder(folderRow: folder, songs: songs, adding: adding)
@@ -1118,7 +1199,6 @@ extension BilibiliPlatform: PlatformAlbumReading, PlatformArtistReading, Platfor
     }
 
     func album(id: Int) async throws -> AlbumDetailResponse {
-        await syncClientSession()
         let item = try store.catalogAlbum(id, on: .bilibili)
         let loaded = try await loadCollection(item)
         let tracks = try store.tracks(loaded.songs)
@@ -1138,27 +1218,28 @@ extension BilibiliPlatform: PlatformAlbumReading, PlatformArtistReading, Platfor
         }
         let artistName = merged.artistName.isEmpty ? (tracks.first?.artistNames ?? "") : merged.artistName
         let artistID = tracks.first?.artists.first?.id ?? 0
-        let detail = try PlatformCatalogStore.decode(AlbumDetail.self, [
-            "id": id,
-            "name": merged.name,
-            "picUrl": merged.coverURL?.absoluteString ?? tracks.first?.album.picUrl ?? "",
-            "description": loaded.description,
-            "company": "",
-            "publishTime": merged.releaseDateMS ?? 0,
-            "size": tracks.count,
-            "subType": merged.releaseType ?? "",
-            "artist": ["id": artistID, "name": artistName]
-        ])
+        let detail = AlbumDetail(
+            id: id,
+            name: merged.name,
+            picUrl: merged.coverURL?.absoluteString ?? tracks.first?.album.picUrl ?? "",
+            artist: ArtistSummary(id: artistID, name: artistName, picUrl: nil),
+            publishTime: merged.releaseDateMS ?? 0,
+            description: loaded.description,
+            company: "",
+            size: tracks.count,
+            subType: merged.releaseType ?? ""
+        )
         return AlbumDetailResponse(album: detail, songs: tracks)
     }
 
     func artist(id: Int) async throws -> ArtistPage {
-        await syncClientSession()
         let item = try store.catalogArtist(id, on: .bilibili)
         guard let mid = BilibiliValidators.numberID(item.id) else {
             throw BilibiliError.notFound("请在歌手搜索中选择 UP 主")
         }
-        let response = try await client.get("web-interface/card", params: ["mid": mid], stage: .artist)
+        async let cardTask = client.get("web-interface/card", params: ["mid": mid], stage: .artist)
+        async let tracksTask = artistTracks(id: id, limit: 12, offset: 0)
+        let (response, (_, hotTracks, _)) = try await (cardTask, tracksTask)
         let card = response["card"] ?? .object([:])
         let name = BilibiliValidators.cleanText(card["name"]).isEmpty ? item.name : BilibiliValidators.cleanText(card["name"])
         let cover = BilibiliValidators.normalizeImageURL(card["face"]) ?? item.coverURL
@@ -1171,7 +1252,6 @@ extension BilibiliPlatform: PlatformAlbumReading, PlatformArtistReading, Platfor
             store.persist()
         }
 
-        let (_, hotTracks, _) = try await artistTracks(id: id, limit: 12, offset: 0)
         let summary = ArtistSummary(
             id: id,
             name: name,
@@ -1184,7 +1264,6 @@ extension BilibiliPlatform: PlatformAlbumReading, PlatformArtistReading, Platfor
     }
 
     func artistTracks(id: Int, limit: Int, offset: Int) async throws -> (name: String, tracks: [Track], hasMore: Bool) {
-        await syncClientSession()
         let item = try store.catalogArtist(id, on: .bilibili)
         guard let mid = BilibiliValidators.numberID(item.id) else {
             throw BilibiliError.notFound("请在歌手搜索中选择 UP 主")
@@ -1207,29 +1286,46 @@ extension BilibiliPlatform: PlatformAlbumReading, PlatformArtistReading, Platfor
     }
 
     func artistAlbums(_ artist: ProviderArtist, limit: Int, offset: Int) async throws -> (albums: [ProviderAlbum], hasMore: Bool) {
-        await syncClientSession()
         guard let mid = BilibiliValidators.numberID(artist.id) else {
             throw BilibiliError.notFound("请在歌手搜索中选择 UP 主")
         }
-        let page = 1 + (offset / 20)
-        let data = try await client.get(
-            "polymer/web-space/seasons_series_list",
-            params: ["mid": mid, "page_num": String(page), "page_size": "20"],
-            sign: true,
-            stage: .albums
-        )
-        let groups = data["items_lists"] ?? .object([:])
-        let seasons = BilibiliModels.objectList(groups["seasons_list"]).compactMap {
-            BilibiliModels.collection(meta: $0["meta"] ?? $0, kind: "season", mid: mid)
+        guard limit > 0 else { return ([], false) }
+        let pageSize = min(max(limit, 20), 50)
+        var page = 1 + (max(0, offset) / pageSize)
+        var start = max(0, offset) % pageSize
+        var collected: [ProviderAlbum] = []
+        var seen = Set<String>()
+        var total = 0
+
+        for _ in 0..<3 where collected.count < limit {
+            let data = try await client.get(
+                "polymer/web-space/seasons_series_list",
+                params: ["mid": mid, "page_num": String(page), "page_size": String(pageSize)],
+                sign: true,
+                stage: .albums
+            )
+            let groups = data["items_lists"] ?? .object([:])
+            let seasons = BilibiliModels.objectList(groups["seasons_list"]).compactMap {
+                BilibiliModels.collection(meta: $0["meta"] ?? $0, kind: "season", mid: mid)
+            }
+            let series = BilibiliModels.objectList(groups["series_list"]).compactMap {
+                BilibiliModels.collection(meta: $0["meta"] ?? $0, kind: "series", mid: mid)
+            }
+            let combined = seasons + series
+            if total == 0 {
+                total = groups["page"]?["total"]?.int ?? combined.count
+            }
+            if start < combined.count {
+                for album in combined[start...] where seen.insert(album.id).inserted {
+                    collected.append(album)
+                    if collected.count >= limit { break }
+                }
+            }
+            if combined.count < pageSize || offset + collected.count >= total { break }
+            start = 0
+            page += 1
         }
-        let series = BilibiliModels.objectList(groups["series_list"]).compactMap {
-            BilibiliModels.collection(meta: $0["meta"] ?? $0, kind: "series", mid: mid)
-        }
-        let combined = seasons + series
-        let start = offset % 20
-        let sliced = start < combined.count ? Array(combined[start..<min(start + limit, combined.count)]) : []
-        let total = groups["page"]?["total"]?.int ?? combined.count
-        return (sliced, !sliced.isEmpty && (offset + sliced.count < total))
+        return (collected, !collected.isEmpty && (offset + collected.count < total))
     }
 }
 
@@ -1283,12 +1379,17 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
         return BilibiliModels.objectList(data["archives"]).filter { BilibiliValidators.bv($0["bvid"]?.string) != nil }
     }
 
-    private func loadChartSongs(chartID: String) async throws -> [ProviderSong] {
+    private func loadChartSongs(chartID: String, prefetchedHits: [JSONValue]? = nil) async throws -> [ProviderSong] {
         switch chartID {
         case "chart:music":
             return try await resolveVideoRows(try await fetchMusicFeedArchives(displayID: feedRevision))
         case "chart:mv":
-            let hits = try await fetchPopularHits()
+            let hits: [JSONValue]
+            if let prefetchedHits {
+                hits = prefetchedHits
+            } else {
+                hits = try await fetchPopularHits()
+            }
             let mvRows: [JSONValue] = hits.compactMap { h in
                 guard let bvid = BilibiliValidators.bv(h["mv_bvid"]?.string) else { return nil }
                 return .object([
@@ -1300,7 +1401,12 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
             let cards = try await client.videoCards(hits: mvRows)
             return try await resolveVideoRows(cards)
         case "chart:hot":
-            let hits = try await fetchPopularHits()
+            let hits: [JSONValue]
+            if let prefetchedHits {
+                hits = prefetchedHits
+            } else {
+                hits = try await fetchPopularHits()
+            }
             var seen = Set<String>()
             var songs: [ProviderSong] = []
             for h in hits {
@@ -1326,35 +1432,78 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
         }
     }
 
+    private func fetchPopularHitsResult() async -> Result<[JSONValue], Error> {
+        do { return .success(try await fetchPopularHits()) }
+        catch { return .failure(error) }
+    }
+
+    private func loadChartSongsResult(chartID: String, prefetchedHits: [JSONValue]? = nil) async -> Result<[ProviderSong], Error> {
+        do { return .success(try await loadChartSongs(chartID: chartID, prefetchedHits: prefetchedHits)) }
+        catch { return .failure(error) }
+    }
+
+    private func optionalChartSongsResult(include: Bool, chartID: String) async -> Result<[ProviderSong], Error>? {
+        guard include else { return nil }
+        return await loadChartSongsResult(chartID: chartID)
+    }
+
     private func buildOverview(onlyCharts: Bool = false) async throws -> (playlists: [ProviderPlaylist], hot: [ProviderSong], music: [ProviderSong]) {
         let defs = onlyCharts ? Self.chartDefinitions.filter { $0.kind == "chart" } : Self.chartDefinitions
+        let includeMusic = defs.contains { $0.id == "chart:music" }
+
+        // Fetch popular hits (shared by chart:hot & chart:mv) and music feed concurrently.
+        async let popularTask = fetchPopularHitsResult()
+        async let musicTask = optionalChartSongsResult(include: includeMusic, chartID: "chart:music")
+
+        let popularResult = await popularTask
+        var songsByID: [String: [ProviderSong]] = [:]
+        var firstError: Error?
+
+        switch popularResult {
+        case .success(let hits):
+            async let hotSongsTask = loadChartSongsResult(chartID: "chart:hot", prefetchedHits: hits)
+            async let mvSongsTask = loadChartSongsResult(chartID: "chart:mv", prefetchedHits: hits)
+            let (hotRes, mvRes) = await (hotSongsTask, mvSongsTask)
+            switch hotRes {
+            case .success(let list): songsByID["chart:hot"] = list
+            case .failure(let err): if firstError == nil { firstError = err }
+            }
+            switch mvRes {
+            case .success(let list): songsByID["chart:mv"] = list
+            case .failure(let err): if firstError == nil { firstError = err }
+            }
+        case .failure(let err):
+            firstError = err
+        }
+
+        if let musicRes = await musicTask {
+            switch musicRes {
+            case .success(let list): songsByID["chart:music"] = list
+            case .failure(let err): if firstError == nil { firstError = err }
+            }
+        }
+
         var playlists: [ProviderPlaylist] = []
         var hot: [ProviderSong] = []
         var music: [ProviderSong] = []
         var usedCovers = Set<URL>()
-        var firstError: Error?
 
         for def in defs {
-            do {
-                let songs = try await loadChartSongs(chartID: def.id)
-                guard !songs.isEmpty else { continue }
-                if def.id == "chart:hot" { hot = songs }
-                if def.id == "chart:music" { music = songs }
-                let covers = songs.compactMap(\.coverURL)
-                let candidates = (def.id == "chart:hot" && covers.count > 2) ? Array(covers.dropFirst(2)) : covers
-                let cover = candidates.first(where: { !usedCovers.contains($0) }) ?? covers.first
-                if let cover { usedCovers.insert(cover) }
-                playlists.append(BilibiliModels.playlist(
-                    handle: def.id,
-                    title: def.title,
-                    coverURL: cover,
-                    trackCount: songs.count,
-                    isOwned: false,
-                    kind: def.kind
-                ))
-            } catch {
-                if firstError == nil { firstError = error }
-            }
+            guard let songs = songsByID[def.id], !songs.isEmpty else { continue }
+            if def.id == "chart:hot" { hot = songs }
+            if def.id == "chart:music" { music = songs }
+            let covers = songs.compactMap(\.coverURL)
+            let candidates = (def.id == "chart:hot" && covers.count > 2) ? Array(covers.dropFirst(2)) : covers
+            let cover = candidates.first(where: { !usedCovers.contains($0) }) ?? covers.first
+            if let cover { usedCovers.insert(cover) }
+            playlists.append(BilibiliModels.playlist(
+                handle: def.id,
+                title: def.title,
+                coverURL: cover,
+                trackCount: songs.count,
+                isOwned: false,
+                kind: def.kind
+            ))
         }
         if playlists.isEmpty && hot.isEmpty && music.isEmpty, let firstError {
             throw firstError
@@ -1363,12 +1512,10 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
     }
 
     func toplists() async throws -> [ProviderPlaylist] {
-        await syncClientSession()
-        return try await buildOverview(onlyCharts: true).playlists
+        try await buildOverview(onlyCharts: true).playlists
     }
 
     func toplistPreview(id: Int) async throws -> ToplistPreview? {
-        await syncClientSession()
         guard let item = try? store.catalogPlaylist(id) else { return nil }
         let handle = BilibiliModels.playlistHandle(of: item)
         guard handle.hasPrefix("chart:") else { return nil }
@@ -1378,29 +1525,24 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
     }
 
     func recommendedPlaylists(limit: Int) async throws -> [ProviderPlaylist] {
-        await syncClientSession()
-        return Array(try await buildOverview().playlists.prefix(limit))
+        Array(try await buildOverview().playlists.prefix(limit))
     }
 
     func recommendedSongs() async throws -> [Track] {
-        await syncClientSession()
-        return try store.tracks(try await loadChartSongs(chartID: "chart:music"))
+        try store.tracks(try await loadChartSongs(chartID: "chart:music"))
     }
 
     func dailySongs() async throws -> [Track] {
-        await syncClientSession()
-        return try store.tracks(try await loadChartSongs(chartID: "chart:hot"))
+        try store.tracks(try await loadChartSongs(chartID: "chart:hot"))
     }
 
     func personalFM() async throws -> [Track] {
-        await syncClientSession()
         fmPage += 1
         let archives = try await fetchMusicFeedArchives(displayID: fmPage)
         return try store.tracks(try await resolveVideoRows(archives))
     }
 
     func similarSongs(id: Int, limit: Int) async throws -> [Track] {
-        await syncClientSession()
         let song = try store.song(id)
         let (bvid, _) = try BilibiliModels.identity(of: song)
         let data = try await client.get("web-interface/archive/related", params: ["bvid": bvid], stage: .related)
@@ -1422,7 +1564,6 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
     }
 
     func homeFeed(refresh: Bool) async throws -> [HomeDiscoverySlot: HomeDiscoveryContent] {
-        await syncClientSession()
         if refresh {
             fmPage += 1
             feedRevision = fmPage
@@ -1448,7 +1589,6 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
     }
 
     func explorePage(_ feed: ExploreFeed, cursor: ExploreCursor) async throws -> ExplorePage {
-        await syncClientSession()
         guard cursor.offset == 0 else { return ExplorePage(playlists: [], next: nil) }
         let items = try await buildOverview().playlists
         let summaries = try items.map {
@@ -1461,10 +1601,19 @@ extension BilibiliPlatform: PlatformToplists, PlatformRecommendedPlaylists, Plat
 // MARK: - Lyrics
 
 extension BilibiliPlatform: PlatformLyrics {
-    private static let lyricLabelPattern = #"歌[词詞]|\b(?:lyrics?|lrc)\b"#
+    private static let lyricLabelRegex = try! NSRegularExpression(pattern: #"歌[词詞]|\b(?:lyrics?|lrc)\b"#, options: .caseInsensitive)
+    private static let lrcHeaderRegex = try! NSRegularExpression(pattern: #"^\s*\[(?:ti|ar):[^\]\n]+\]"#, options: [.caseInsensitive, .anchorsMatchLines])
+    private static let auLinkRegex = try! NSRegularExpression(pattern: #"(?:bilibili\.com/audio/|\b)au([1-9]\d{0,12})\b"#, options: .caseInsensitive)
+    private static let badSubtitleRegex = try! NSRegularExpression(pattern: #"自动|自動|机翻|機翻|[无無非]歌[词詞]|歌[词詞](?:解说|解析)|\b(?:ai|auto|no lyrics)\b"#, options: .caseInsensitive)
+    private static let romanizedSubtitleRegex = try! NSRegularExpression(pattern: #"罗马|羅馬|拼音|romaji|romaniz|pinyin"#, options: .caseInsensitive)
+    private static let translatedSubtitleRegex = try! NSRegularExpression(pattern: #"翻译|译文|翻譯|譯文|translation"#, options: .caseInsensitive)
+
+    private static func matchesRegex(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
 
     func lyric(for song: ProviderSong) async throws -> LyricResponse {
-        await syncClientSession()
         let (bvid, cid) = try BilibiliModels.identity(of: song)
         let video = try await client.videoView(bvid: bvid)
         let pages = BilibiliModels.objectList(video["pages"])
@@ -1475,17 +1624,16 @@ extension BilibiliPlatform: PlatformLyrics {
         let desc = video["desc"]?.string ?? ""
         // 1. Embedded LRC in single-P video description.
         if pages.count <= 1,
-           (desc.range(of: Self.lyricLabelPattern, options: [.regularExpression, .caseInsensitive]) != nil
-            || desc.range(of: #"^\s*\[(?:ti|ar):[^\]\n]+\]"#, options: [.regularExpression, .caseInsensitive]) != nil),
+           (Self.matchesRegex(Self.lyricLabelRegex, in: desc) || Self.matchesRegex(Self.lrcHeaderRegex, in: desc)),
            let embedded = BilibiliModels.parseEmbeddedLRC(desc, duration: duration) {
             return LyricResponse(lrc: .init(lyric: embedded), tlyric: nil, romalrc: nil, yrc: nil,
                                  ytlrc: nil, yromalrc: nil, lyricUser: nil, transUser: nil, nolyric: nil, uncollected: nil)
         }
 
         // 2. Official au-link lyric referenced in description.
-        if let regex = try? NSRegularExpression(pattern: #"(?:bilibili\.com/audio/|\b)au([1-9]\d{0,12})\b"#, options: .caseInsensitive),
-           let match = regex.firstMatch(in: desc, range: NSRange(location: 0, length: (desc as NSString).length)) {
-            let auID = (desc as NSString).substring(with: match.range(at: 1))
+        let descNS = desc as NSString
+        if let match = Self.auLinkRegex.firstMatch(in: desc, range: NSRange(location: 0, length: descNS.length)) {
+            let auID = descNS.substring(with: match.range(at: 1))
             if let info = try? await client.get(
                 "https://www.bilibili.com/audio/music-service-c/web/song/info",
                 params: ["sid": auID],
@@ -1524,24 +1672,36 @@ extension BilibiliPlatform: PlatformLyrics {
             let lan = row["lan"]?.string ?? ""
             let title = [row["lan_doc"], row["title"]].map(BilibiliValidators.cleanText).joined(separator: " ")
             if (row["type"]?.int ?? 0) != 0 || (row["ai_type"]?.int ?? 0) != 0 || lan.lowercased().hasPrefix("ai-") { continue }
-            guard title.range(of: Self.lyricLabelPattern, options: [.regularExpression, .caseInsensitive]) != nil else { continue }
-            if title.range(of: #"自动|自動|机翻|機翻|[无無非]歌[词詞]|歌[词詞](?:解说|解析)|\b(?:ai|auto|no lyrics)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            guard Self.matchesRegex(Self.lyricLabelRegex, in: title) else { continue }
+            if Self.matchesRegex(Self.badSubtitleRegex, in: title) {
                 continue
             }
             guard let subURL = BilibiliValidators.validSubtitleURL(row["subtitle_url"]?.string) else { continue }
-            if title.range(of: #"罗马|羅馬|拼音|romaji|romaniz|pinyin"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            if Self.matchesRegex(Self.romanizedSubtitleRegex, in: title) {
                 if !romanizedURLs.contains(subURL) { romanizedURLs.append(subURL) }
-            } else if title.range(of: #"翻译|译文|翻譯|譯文|translation"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            } else if Self.matchesRegex(Self.translatedSubtitleRegex, in: title) {
                 if !translatedURLs.contains(subURL) { translatedURLs.append(subURL) }
             } else {
                 if !originalURLs.contains(subURL) { originalURLs.append(subURL) }
             }
         }
 
+        guard !originalURLs.isEmpty else { return Self.emptyLyrics }
+
+        // Download original candidates, translation, and romanization concurrently.
+        let origCandidates = Array(originalURLs.prefix(2))
+        let transURL = translatedURLs.first
+        let romaURL = romanizedURLs.first
+
+        async let origTextsTask = fetchSubtitleTexts(urls: origCandidates)
+        async let transTextTask = fetchOptionalSubtitle(url: transURL)
+        async let romaTextTask = fetchOptionalSubtitle(url: romaURL)
+
+        let (origTexts, transText, romaText) = await (origTextsTask, transTextTask, romaTextTask)
+
         var mainLRC: String? = nil
-        for url in originalURLs.prefix(2) {
-            if let text = try? await client.fetchText(url: url),
-               let parsed = BilibiliModels.parseSubtitleJSON(text, duration: duration) {
+        for text in origTexts {
+            if let text, let parsed = BilibiliModels.parseSubtitleJSON(text, duration: duration) {
                 mainLRC = parsed
                 break
             }
@@ -1549,13 +1709,13 @@ extension BilibiliPlatform: PlatformLyrics {
         guard let mainLRC else { return Self.emptyLyrics }
 
         var transLRC: String? = nil
-        if let url = translatedURLs.first, let text = try? await client.fetchText(url: url) {
-            let parsed = BilibiliModels.parseSubtitleJSON(text, duration: duration)
+        if let transText {
+            let parsed = BilibiliModels.parseSubtitleJSON(transText, duration: duration)
             if parsed != mainLRC { transLRC = parsed }
         }
         var romaLRC: String? = nil
-        if let url = romanizedURLs.first, let text = try? await client.fetchText(url: url) {
-            let parsed = BilibiliModels.parseSubtitleJSON(text, duration: duration)
+        if let romaText {
+            let parsed = BilibiliModels.parseSubtitleJSON(romaText, duration: duration)
             if parsed != mainLRC && parsed != transLRC { romaLRC = parsed }
         }
 
@@ -1572,35 +1732,51 @@ extension BilibiliPlatform: PlatformLyrics {
         lrc: nil, tlyric: nil, romalrc: nil, yrc: nil, ytlrc: nil, yromalrc: nil,
         lyricUser: nil, transUser: nil, nolyric: true, uncollected: nil
     )
+
+    private func fetchOptionalSubtitle(url: URL?) async -> String? {
+        guard let url else { return nil }
+        return try? await client.fetchText(url: url)
+    }
+
+    private func fetchSubtitleTexts(urls: [URL]) async -> [String?] {
+        let client = self.client
+        return await withTaskGroup(of: (Int, String?).self) { group in
+            for (idx, url) in urls.enumerated() {
+                group.addTask { (idx, try? await client.fetchText(url: url)) }
+            }
+            var slots: [String?] = Array(repeating: nil, count: urls.count)
+            for await (idx, text) in group { slots[idx] = text }
+            return slots
+        }
+    }
 }
 
 // MARK: - Comments
 
 extension BilibiliPlatform: PlatformComments, PlatformCommentWriting {
-    private static func mapCommentObjects(_ rows: [JSONValue]) -> [[String: Any]] {
-        rows.compactMap { row -> [String: Any]? in
+    private static func mapComments(_ rows: [JSONValue]) -> [SongComment] {
+        rows.compactMap { row -> SongComment? in
             guard let idStr = BilibiliValidators.numberID(row["rpid_str"] ?? row["rpid"]),
                   let commentID = Int(idStr) else { return nil }
             let content = BilibiliValidators.cleanText(row["content"]?["message"])
             let ctime = row["ctime"]?.double ?? 0
             guard !content.isEmpty, ctime > 0 else { return nil }
-            return [
-                "commentId": commentID,
-                "content": content,
-                "time": ctime * 1000.0,
-                "likedCount": row["like"]?.int ?? 0,
-                "liked": row["action"]?.int == 1,
-                "user": [
-                    "userId": row["mid"]?.int ?? 0,
-                    "nickname": BilibiliValidators.cleanText(row["member"]?["uname"]),
-                    "avatarUrl": BilibiliValidators.normalizeImageURL(row["member"]?["avatar"])?.absoluteString ?? ""
-                ]
-            ]
+            return SongComment(
+                commentId: commentID,
+                user: SongComment.Author(
+                    userId: row["mid"]?.int ?? 0,
+                    nickname: BilibiliValidators.cleanText(row["member"]?["uname"]),
+                    avatarUrl: BilibiliValidators.normalizeImageURL(row["member"]?["avatar"])?.absoluteString ?? ""
+                ),
+                content: content,
+                time: ctime * 1000.0,
+                likedCount: row["like"]?.int ?? 0,
+                liked: row["action"]?.int == 1
+            )
         }
     }
 
     func comments(for song: ProviderSong, sort: SongCommentSort, offset: Int, before: Double, limit: Int) async throws -> SongCommentsPage {
-        await syncClientSession()
         let oid = try await aid(of: song)
         let page = 1 + (offset / 20)
         let data = try await client.get(
@@ -1616,23 +1792,22 @@ extension BilibiliPlatform: PlatformComments, PlatformCommentWriting {
             ttl: 30,
             group: "comments"
         )
-        let allItems = Self.mapCommentObjects(BilibiliModels.objectList(data["replies"]))
+        let allItems = Self.mapComments(BilibiliModels.objectList(data["replies"]))
         let start = offset % 20
         let items = start < allItems.count ? Array(allItems[start..<min(start + limit, allItems.count)]) : []
         let total = data["page"]?["count"]?.int ?? 0
         let hasMore = !items.isEmpty && (offset + items.count < total)
-        let hotItems = sort == .hot ? items : (offset == 0 ? Self.mapCommentObjects(BilibiliModels.objectList(data["hots"])) : [])
-        return try PlatformCatalogStore.decode(SongCommentsPage.self, [
-            "comments": items,
-            "hotComments": hotItems,
-            "total": total,
-            "more": hasMore,
-            "hasMore": hasMore
-        ])
+        let hotItems = sort == .hot ? items : (offset == 0 ? Self.mapComments(BilibiliModels.objectList(data["hots"])) : [])
+        return SongCommentsPage(
+            comments: items,
+            hotComments: hotItems,
+            total: total,
+            more: hasMore,
+            hasMore: hasMore
+        )
     }
 
     func likeComment(trackID: Int, commentID: Int, like: Bool) async throws {
-        await syncClientSession()
         let song = try store.song(trackID)
         let oid = try await aid(of: song)
         _ = try await client.post("v2/reply/action", form: [
@@ -1645,7 +1820,6 @@ extension BilibiliPlatform: PlatformComments, PlatformCommentWriting {
     }
 
     func sendComment(trackID: Int, content: String, replyingTo commentID: Int?) async throws {
-        await syncClientSession()
         let song = try store.song(trackID)
         let oid = try await aid(of: song)
         let reply = commentID.map(String.init) ?? "0"
@@ -1661,7 +1835,6 @@ extension BilibiliPlatform: PlatformComments, PlatformCommentWriting {
     }
 
     func deleteComment(trackID: Int, commentID: Int) async throws {
-        await syncClientSession()
         let song = try store.song(trackID)
         let oid = try await aid(of: song)
         _ = try await client.post("v2/reply/del", form: [

@@ -1,14 +1,8 @@
-#if os(macOS)
-import Combine
-#endif
+#if os(iOS)
 import MetalKit
 import QuartzCore
 import SwiftUI
-#if os(iOS)
 import UIKit
-#elseif os(macOS)
-import AppKit
-#endif
 
 // MARK: - Spring Physics
 
@@ -1207,3 +1201,4 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         }
     }
 }
+#endif

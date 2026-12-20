@@ -1,5 +1,4 @@
 import Foundation
-import os
 import Security
 
 /// 100% pure-native Swift YouTube Music platform.
@@ -32,6 +31,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
     PlatformPersonalFM,
     PlatformIntelligenceMode,
     PlatformHomeFeed,
+    PlatformExplore,
     PlatformNewAlbums,
     PlatformTopArtists,
     PlatformCategoryPlaylists,
@@ -42,83 +42,87 @@ final class YouTubeMusicPlatform: MusicPlatform,
 
     private static let sessionKey = "youtube-music.session.v1"
     private static let profileKey = "youtube-music.profile.v1"
-    private nonisolated static let fingerprintLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let videoPrefixRegex = try! NSRegularExpression(pattern: #"^(?:video|mv|视频|影片)[:：]\s*"#, options: .caseInsensitive)
 
     private nonisolated static let glyphPath =
         "12 1 m 18.08 1 23 5.92 23 12 c 23 18.08 18.08 23 12 23 c 5.92 23 1 18.08 1 12 c 1 5.92 5.92 1 12 1 c h " +
         "12 3.5 m 7.31 3.5 3.5 7.31 3.5 12 c 3.5 16.69 7.31 20.5 12 20.5 c 16.69 20.5 20.5 16.69 20.5 12 c " +
         "20.5 7.31 16.69 3.5 12 3.5 c h 9.5 7 m 17 12 l 9.5 17 l h"
 
-    nonisolated let descriptor = PlatformDescriptor(
-        provider: .youtubeMusic,
-        name: "YouTube Music",
-        shortName: "YTM",
-        palette: [0xFF0033, 0xFF3355, 0xC90026, 0xFF8094],
-        glyph: YouTubeMusicPlatform.glyphPath,
-        endpoints: [
-            .login: .init("cookie"),
-            .profile: .init("account/account_menu"),
-            .songDetails: .init("music/get_queue"),
-            .searchSongs: .init("search"),
-            .searchArtists: .init("search"),
-            .searchAlbums: .init("search"),
-            .searchPlaylists: .init("search"),
-            .searchSuggestions: .init("music/get_search_suggestions"),
-            .playback: .init("player"),
-            .audioQualities: .init("player"),
-            .userPlaylists: .init("browse/FEmusic_liked_playlists"),
-            .likedSongs: .init("browse/VLLM"),
-            .recentPlays: .init("browse/FEmusic_history"),
-            .playlistDetail: .init("browse/VL"),
-            .playlistCreation: .init("playlist/create"),
-            .playlistDeletion: .init("playlist/delete"),
-            .playlistTrackAddition: .init("browse/edit_playlist"),
-            .playlistChanges: .init("browse/edit_playlist"),
-            .favoriteChanges: .init("like/like"),
-            .playlistSubscriptions: .init("like/like"),
-            .collectionAlbums: .init("browse/FEmusic_liked_albums"),
-            .collectionArtists: .init("browse/FEmusic_library_corpus_artists"),
-            .albumDetail: .init("browse/MPRE"),
-            .artistDetail: .init("browse/UC"),
-            .artistAlbums: .init("browse/MPAD"),
-            .similarArtists: .init("browse/UC"),
-            .personalizedSuggestions: .init("next"),
-            .toplists: .init("browse/FEmusic_charts"),
-            .toplistSongs: .init("browse/VL"),
-            .recommendedPlaylists: .init("browse/FEmusic_home"),
-            .recommendedSongs: .init("browse/FEmusic_home"),
-            .personalFM: .init("next"),
-            .intelligenceList: .init("next"),
-            .newAlbums: .init("browse/FEmusic_new_releases_albums"),
-            .topArtists: .init("browse/FEmusic_charts"),
-            .lyrics: .init("browse/lyrics"),
-            .comments: .init("next/comments"),
-        ],
-        homeModules: [.discovery(.playlists), .discovery(.trending), .albums, .artists],
-        homeFeed: [
-            .init(slot: .playlists, title: String(localized: "推荐歌单"), layout: .playlists),
-            .init(slot: .trending, title: String(localized: "精选歌曲"), layout: .songs),
-        ],
-        audioSource: NativePlatformAudioSource(provider: .youtubeMusic),
-        homeContinuousMix: .personalFM,
-        namesOwnQualityTiers: true,
-        commentsNeedLogin: false,
-        sessionFingerprint: { YouTubeMusicPlatform.fingerprintLock.withLock { $0 } },
-        likedSongsAlwaysAvailable: true
-    )
+    nonisolated let descriptor: PlatformDescriptor
 
-    private let client = YouTubeMusicClient()
-    private var currentSession: YouTubeMusicSession?
+    private let sessionStore = YouTubeMusicSessionStore()
+    private let client: YouTubeMusicClient
     private var cachedProfile: PlatformProfile?
+    private var cachedExploreShelves: [ExploreShelf] = [.recommended]
+    private var exploreCategoryEndpoints: [String: (browseID: String, params: String?)] = [:]
+
+    private var currentSession: YouTubeMusicSession? { sessionStore.session }
 
     private init() {
+        let sessionStore = self.sessionStore
+        self.client = YouTubeMusicClient(sessionStore: sessionStore)
+        self.descriptor = PlatformDescriptor(
+            provider: .youtubeMusic,
+            name: "YouTube Music",
+            shortName: "YTM",
+            palette: [0xFF0033, 0xFF3355, 0xC90026, 0xFF8094],
+            glyph: YouTubeMusicPlatform.glyphPath,
+            endpoints: [
+                .login: .init("cookie"),
+                .profile: .init("account/account_menu"),
+                .songDetails: .init("music/get_queue"),
+                .searchSongs: .init("search"),
+                .searchArtists: .init("search"),
+                .searchAlbums: .init("search"),
+                .searchPlaylists: .init("search"),
+                .searchSuggestions: .init("music/get_search_suggestions"),
+                .playback: .init("player"),
+                .audioQualities: .init("player"),
+                .userPlaylists: .init("browse/FEmusic_liked_playlists"),
+                .likedSongs: .init("browse/VLLM"),
+                .recentPlays: .init("browse/FEmusic_history"),
+                .playlistDetail: .init("browse/VL"),
+                .playlistCreation: .init("playlist/create"),
+                .playlistDeletion: .init("playlist/delete"),
+                .playlistTrackAddition: .init("browse/edit_playlist"),
+                .playlistChanges: .init("browse/edit_playlist"),
+                .favoriteChanges: .init("like/like"),
+                .playlistSubscriptions: .init("like/like"),
+                .collectionAlbums: .init("browse/FEmusic_liked_albums"),
+                .collectionArtists: .init("browse/FEmusic_library_corpus_artists"),
+                .albumDetail: .init("browse/MPRE"),
+                .artistDetail: .init("browse/UC"),
+                .artistAlbums: .init("browse/MPAD"),
+                .similarArtists: .init("browse/UC"),
+                .personalizedSuggestions: .init("next"),
+                .toplists: .init("browse/FEmusic_charts"),
+                .toplistSongs: .init("browse/VL"),
+                .recommendedPlaylists: .init("browse/FEmusic_home"),
+                .recommendedSongs: .init("browse/FEmusic_home"),
+                .personalFM: .init("next"),
+                .intelligenceList: .init("next"),
+                .newAlbums: .init("browse/FEmusic_new_releases_albums"),
+                .topArtists: .init("browse/FEmusic_charts"),
+                .lyrics: .init("browse/lyrics"),
+                .comments: .init("next/comments"),
+            ],
+            homeModules: [.discovery(.playlists), .discovery(.trending), .albums, .artists],
+            homeFeed: [
+                .init(slot: .playlists, title: String(localized: "推荐歌单"), layout: .playlists),
+                .init(slot: .trending, title: String(localized: "精选歌曲"), layout: .songs),
+            ],
+            audioSource: NativePlatformAudioSource(provider: .youtubeMusic),
+            homeContinuousMix: .personalFM,
+            namesOwnQualityTiers: true,
+            commentsNeedLogin: false,
+            sessionFingerprint: { sessionStore.fingerprint },
+            likedSongsAlwaysAvailable: true
+        )
         if let creds = loadStoredCredentials(),
            let parsed = YouTubeMusicSession.parse(credentials: creds, requireUserID: true) {
-            currentSession = parsed
-            Self.fingerprintLock.withLock { $0 = parsed.fingerprint }
+            sessionStore.replace(parsed)
             cachedProfile = loadStoredProfile() ?? PlatformProfile(userID: parsed.userID, nickname: parsed.userID)
-            let client = self.client
-            Task { await client.setSession(parsed) }
         }
     }
 
@@ -189,30 +193,21 @@ final class YouTubeMusicPlatform: MusicPlatform,
         let profile = PlatformProfile(userID: parsed.userID, nickname: account.nickname, avatarURL: account.avatarURL)
         saveStoredProfile(profile)
         let restoredSession = parsed
-        currentSession = restoredSession
+        sessionStore.replace(restoredSession)
         cachedProfile = profile
-        Self.fingerprintLock.withLock { $0 = restoredSession.fingerprint }
-        let client = self.client
-        Task { await client.setSession(restoredSession) }
     }
 
     func adoptRenewedSession(_ credentials: [String: String]) {
         guard let parsed = YouTubeMusicSession.parse(credentials: credentials, fallbackUserID: activeUserID) else { return }
         try? saveStoredCredentials(credentials)
-        currentSession = parsed
-        Self.fingerprintLock.withLock { $0 = parsed.fingerprint }
-        let client = self.client
-        Task { await client.setSession(parsed) }
+        sessionStore.replace(parsed)
     }
 
     func clearSession() throws {
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.profileKey)
-        currentSession = nil
+        sessionStore.replace(nil)
         cachedProfile = nil
-        Self.fingerprintLock.withLock { $0 = nil }
-        let client = self.client
-        Task { await client.setSession(nil) }
     }
 
     func clearTransientCache() {
@@ -221,21 +216,19 @@ final class YouTubeMusicPlatform: MusicPlatform,
     }
 
     func makeQRLogin() -> PlatformQRLogin? {
-        YouTubeMusicLogin()
+        YouTubeMusicLogin(client: client)
     }
 
     func refreshSessionProfile() async -> Bool {
-        guard let active = currentSession else { return false }
-        let verifier = YouTubeMusicClient(session: active)
-        guard let (profile, isPremium, visitor) = try? await verifier.verifyIdentity(initial: false) else {
+        guard currentSession != nil else { return false }
+        guard let (profile, isPremium, visitor) = try? await client.verifyIdentity(initial: false) else {
             return false
         }
         if let isPremium {
-            currentSession?.premium = isPremium
-            await client.updatePremium(isPremium)
+            sessionStore.updatePremium(isPremium)
         }
         if let visitor, !visitor.isEmpty {
-            currentSession?.visitor = visitor
+            sessionStore.updateVisitor(visitor)
         }
         let changed = cachedProfile != profile
         cachedProfile = profile
@@ -250,8 +243,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
         if !readsProfile && !parsed.userID.isEmpty {
             return PlatformProfile(userID: parsed.userID, nickname: nickname.isEmpty ? parsed.userID : nickname)
         }
-        let verifier = YouTubeMusicClient(session: parsed)
-        let (profile, _, _) = try await verifier.verifyIdentity(initial: false)
+        let (profile, _, _) = try await client.verifyIdentity(initial: false, overrideSession: parsed)
         return profile
     }
 
@@ -264,9 +256,8 @@ final class YouTubeMusicPlatform: MusicPlatform,
         guard let parsed = YouTubeMusicSession.parse(credentials: account.credentials, fallbackUserID: account.userID) else {
             return .invalid
         }
-        let verifier = YouTubeMusicClient(session: parsed)
         do {
-            _ = try await verifier.verifyIdentity(initial: false)
+            _ = try await client.verifyIdentity(initial: false, overrideSession: parsed)
             return .valid
         } catch ProviderRequestError.needLogin {
             return .invalid
@@ -283,17 +274,16 @@ final class YouTubeMusicPlatform: MusicPlatform,
         guard let parsed = YouTubeMusicSession.parse(credentials: account.credentials, fallbackUserID: account.userID) else {
             return (.unknown, nil)
         }
-        let verifier = YouTubeMusicClient(session: parsed)
-        let (profile, detectedPremium, _) = try await verifier.verifyIdentity(initial: false)
+        let (profile, detectedPremium, _) = try await client.verifyIdentity(initial: false, overrideSession: parsed)
 
-        let isSameActive = currentSession?.userID == parsed.userID && currentSession?.fingerprint == parsed.fingerprint
+        let active = currentSession
+        let isSameActive = active?.userID == parsed.userID && active?.fingerprint == parsed.fingerprint
         var finalPremium = detectedPremium
         if finalPremium == nil && isSameActive {
-            finalPremium = await client.cachedPremium() ?? currentSession?.premium
+            finalPremium = active?.premium
         }
         if let finalPremium, isSameActive {
-            currentSession?.premium = finalPremium
-            await client.updatePremium(finalPremium)
+            sessionStore.updatePremium(finalPremium)
         }
         if isSameActive {
             cachedProfile = profile
@@ -359,8 +349,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
 
     private func stripVideoPrefix(_ text: String) -> (isVideo: Bool, cleaned: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"^(?:video|mv|视频|影片)[:：]\s*"#, options: .caseInsensitive),
-              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        guard let match = Self.videoPrefixRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               let range = Range(match.range, in: trimmed) else {
             return (false, trimmed)
         }
@@ -515,7 +504,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
             return PlatformStream(url: nil)
         }
         if extraction.hasHighQualityAAC && currentSession != nil {
-            currentSession?.premium = true
+            sessionStore.updatePremium(true)
         }
         return PlatformStream(
             url: YouTubeMusicClient.decorateStreamURL(chosen),
@@ -628,8 +617,8 @@ final class YouTubeMusicPlatform: MusicPlatform,
 
     // MARK: - PlatformPlaylistReading, Editing, Favorites & Subscriptions
 
-    private func collectPlaylistTracks(initial: [String: Any], target: Int = Int.max) async throws -> (songs: [ProviderSong], more: Bool) {
-        let (items, more) = try await client.collect(path: "browse", initial: initial, target: target) { data -> ([ProviderSong], String, Bool) in
+    private func collectPlaylistTracks(initial: [String: Any], target: Int = Int.max, fresh: Bool = false) async throws -> (songs: [ProviderSong], more: Bool) {
+        let (items, more) = try await client.collect(path: "browse", initial: initial, target: target, fresh: fresh) { data -> ([ProviderSong], String, Bool) in
             guard let block = YouTubeMusicParser.shelf(data, playlist: true) else { return ([], "", true) }
             let songs = YouTubeMusicParser.parseItems(block).songs
             return (songs, YouTubeMusicParser.token(block), true)
@@ -650,7 +639,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
         let params = data?[YouTubeMusicKeys.params]?.string
         let response = try await client.browse("VL" + pid, params: params, ttl: 30, fresh: fresh)
         let h = YouTubeMusicParser.header(response)
-        let (songs, more) = try await collectPlaylistTracks(initial: response, target: target)
+        let (songs, more) = try await collectPlaylistTracks(initial: response, target: target, fresh: fresh)
         let isOwned = YouTubeMusicParser.first(response, keys: "musicEditablePlaylistDetailHeaderRenderer", "musicPlaylistEditHeaderRenderer") != nil
         let isLiked = pid == "LM"
         let likeButton = YouTubeMusicParser.first(h["buttons"], keys: "likeButtonRenderer")
@@ -744,7 +733,10 @@ final class YouTubeMusicPlatform: MusicPlatform,
             "actions": [["action": "ACTION_SET_PLAYLIST_NAME", "playlistName": title]]
         ])
         let returned = YouTubeMusicParser.str(res["playlistName"])
-        return returned.isEmpty ? title : returned
+        let finalName = returned.isEmpty ? title : returned
+        PlatformCatalogStore.shared.catalog.playlists[id]?.name = finalName
+        PlatformCatalogStore.shared.persist()
+        return finalName
     }
 
     func updatePlaylistTracks(id: Int, trackIDs: [Int], adding: Bool) async throws {
@@ -765,31 +757,47 @@ final class YouTubeMusicPlatform: MusicPlatform,
                 ])
             }
         } else {
-            let freshContent = try await loadPlaylistContent(playlist, target: Int.max, fresh: true)
-            var setIDsByVideo: [String: [String]] = [:]
-            for s in freshContent.songs {
-                if let setID = s.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string, !setID.isEmpty {
-                    setIDsByVideo[s.platformHandle, default: []].append(setID)
-                }
+            let allHaveSetID = songs.allSatisfy {
+                !(($0.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string ?? "").isEmpty)
             }
-            for song in songs {
-                let vid = song.platformHandle
-                var candidates = setIDsByVideo[vid] ?? []
-                let supplied = song.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string
-                let matchedIndex: Int?
-                if let supplied, !supplied.isEmpty {
-                    matchedIndex = candidates.firstIndex(of: supplied)
-                } else {
-                    matchedIndex = candidates.isEmpty ? nil : 0
+            if allHaveSetID {
+                for song in songs {
+                    let vid = song.platformHandle
+                    guard let setID = song.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string,
+                          !setID.isEmpty else { continue }
+                    actions.append([
+                        "action": "ACTION_REMOVE_VIDEO",
+                        "removedVideoId": vid,
+                        "setVideoId": setID
+                    ])
                 }
-                guard let idx = matchedIndex else { continue }
-                let chosenSetID = candidates.remove(at: idx)
-                setIDsByVideo[vid] = candidates
-                actions.append([
-                    "action": "ACTION_REMOVE_VIDEO",
-                    "removedVideoId": vid,
-                    "setVideoId": chosenSetID
-                ])
+            } else {
+                let freshContent = try await loadPlaylistContent(playlist, target: Int.max, fresh: true)
+                var setIDsByVideo: [String: [String]] = [:]
+                for s in freshContent.songs {
+                    if let setID = s.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string, !setID.isEmpty {
+                        setIDsByVideo[s.platformHandle, default: []].append(setID)
+                    }
+                }
+                for song in songs {
+                    let vid = song.platformHandle
+                    var candidates = setIDsByVideo[vid] ?? []
+                    let supplied = song.reference.pluginData?[YouTubeMusicKeys.setVideoID]?.string
+                    let matchedIndex: Int?
+                    if let supplied, !supplied.isEmpty {
+                        matchedIndex = candidates.firstIndex(of: supplied)
+                    } else {
+                        matchedIndex = candidates.isEmpty ? nil : 0
+                    }
+                    guard let idx = matchedIndex else { continue }
+                    let chosenSetID = candidates.remove(at: idx)
+                    setIDsByVideo[vid] = candidates
+                    actions.append([
+                        "action": "ACTION_REMOVE_VIDEO",
+                        "removedVideoId": vid,
+                        "setVideoId": chosenSetID
+                    ])
+                }
             }
         }
 
@@ -927,23 +935,38 @@ final class YouTubeMusicPlatform: MusicPlatform,
         }
         let tracks = try store.tracks(enriched)
 
-        var artistObj: [String: Any]?
+        let artistSummary: ArtistSummary?
         if let firstArtist = artists.first {
-            let aid = firstArtist.id.map { PlatformCatalogStore.identifier(provider: .youtubeMusic, kind: "artist", value: $0) } ?? 0
-            artistObj = ["id": aid, "name": firstArtist.name]
+            let aid: Int
+            if let rawID = firstArtist.id, !rawID.isEmpty {
+                aid = PlatformCatalogStore.identifier(provider: .youtubeMusic, kind: "artist", value: rawID)
+                if store.catalog.artists[aid] == nil {
+                    store.catalog.artists[aid] = ProviderArtist(
+                        id: rawID,
+                        name: firstArtist.name,
+                        coverURL: nil,
+                        source: .youtubeMusic
+                    )
+                    store.persist()
+                }
+            } else {
+                aid = 0
+            }
+            artistSummary = ArtistSummary(id: aid, name: firstArtist.name, picUrl: nil)
         } else if !catalogAlbum.artistName.isEmpty {
-            artistObj = ["id": 0, "name": catalogAlbum.artistName]
+            artistSummary = ArtistSummary(id: 0, name: catalogAlbum.artistName, picUrl: nil)
+        } else {
+            artistSummary = nil
         }
-        var albumObj: [String: Any] = [
-            "id": id,
-            "name": title,
-            "size": tracks.count,
-            "publishTime": catalogAlbum.releaseDateMS ?? 0
-        ]
-        if let cover { albumObj["picUrl"] = cover }
-        if let desc { albumObj["description"] = desc }
-        if let artistObj { albumObj["artist"] = artistObj }
-        let detail = try PlatformCatalogStore.decode(AlbumDetail.self, albumObj)
+        let detail = AlbumDetail(
+            id: id,
+            name: title,
+            picUrl: cover,
+            artist: artistSummary,
+            publishTime: catalogAlbum.releaseDateMS ?? 0,
+            description: desc,
+            size: tracks.count
+        )
         return AlbumDetailResponse(album: detail, songs: tracks)
     }
 
@@ -1199,6 +1222,55 @@ final class YouTubeMusicPlatform: MusicPlatform,
         return try PlatformCatalogStore.shared.registerProviderArtists(Array(artists.prefix(max(1, limit))), provider: .youtubeMusic)
     }
 
+    // MARK: - PlatformExplore & PlatformCategoryPlaylists
+
+    var exploreShelves: [ExploreShelf] { cachedExploreShelves }
+
+    private static func encodedMoodCategoryID(browseID: String, params: String) -> String {
+        "ytm:\(NativePlatformHTTP.percentEncode(browseID)):\(NativePlatformHTTP.percentEncode(params))"
+    }
+
+    func refreshExploreShelves() async -> Bool? {
+        guard let directory = try? await client.browse("FEmusic_moods_and_genres", ttl: 300) else {
+            return nil
+        }
+        var shelves: [ExploreShelf] = [.recommended]
+        var endpoints: [String: (browseID: String, params: String?)] = [:]
+        var seen = Set<String>()
+        for btn in YouTubeMusicParser.findAll(directory["contents"], keys: ["musicNavigationButtonRenderer"]) {
+            let ep = ((btn["clickCommand"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
+                ?? ((btn["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
+            let title = YouTubeMusicParser.label(btn["buttonText"])
+            let browseID = YouTubeMusicParser.str(ep?["browseId"])
+            let params = YouTubeMusicParser.str(ep?["params"])
+            guard !title.isEmpty, !browseID.isEmpty else { continue }
+            let encodedID = Self.encodedMoodCategoryID(browseID: browseID, params: params)
+            guard seen.insert(encodedID).inserted else { continue }
+            let endpoint = (browseID: browseID, params: params.isEmpty ? nil : params)
+            endpoints[encodedID] = endpoint
+            if !params.isEmpty { endpoints[params] = endpoint }
+            endpoints[title.lowercased()] = endpoint
+            shelves.append(ExploreShelf(title: title, feed: .category(encodedID), tier: .styles))
+        }
+        let changed = shelves.map(\.feed) != cachedExploreShelves.map(\.feed)
+        cachedExploreShelves = shelves
+        exploreCategoryEndpoints = endpoints
+        return changed
+    }
+
+    func explorePage(_ feed: ExploreFeed, cursor: ExploreCursor) async throws -> ExplorePage {
+        guard let category = feed.category else {
+            guard cursor.offset == 0 else { return ExplorePage(playlists: [], next: nil) }
+            return try await recommendedExplorePage()
+        }
+        let page = try await categoryPlaylists(category: category, order: "hot", limit: 30, offset: cursor.offset)
+        let hasNext = (page.more == true) && !page.playlists.isEmpty
+        return ExplorePage(
+            playlists: page.playlists,
+            next: hasNext ? ExploreCursor(offset: cursor.offset + page.playlists.count) : nil
+        )
+    }
+
     func categoryPlaylists(category: String, order: String, limit: Int, offset: Int) async throws -> CategoryPlaylistsPage {
         let key = category.trimmingCharacters(in: .whitespacesAndNewlines)
         let store = PlatformCatalogStore.shared
@@ -1209,22 +1281,10 @@ final class YouTubeMusicPlatform: MusicPlatform,
             return CategoryPlaylistsPage(playlists: mapped, total: home.playlists.count, more: offset + slice.count < home.playlists.count)
         }
 
-        let directory = try await client.browse("FEmusic_moods_and_genres", ttl: 300)
-        var matchedEndpoint: (browseID: String, params: String?)?
-        for btn in YouTubeMusicParser.findAll(directory["contents"], keys: ["musicNavigationButtonRenderer"]) {
-            let ep = ((btn["clickCommand"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
-                ?? ((btn["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])
-            let title = YouTubeMusicParser.label(btn["buttonText"])
-            let browseID = YouTubeMusicParser.str(ep?["browseId"])
-            let params = YouTubeMusicParser.str(ep?["params"])
-            guard !title.isEmpty, !browseID.isEmpty else { continue }
-            let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
-            let encodedID = "ytm:\(browseID.addingPercentEncoding(withAllowedCharacters: unreserved) ?? browseID):\(params.addingPercentEncoding(withAllowedCharacters: unreserved) ?? params)"
-            if key == encodedID || key == params || key.lowercased() == title.lowercased() {
-                matchedEndpoint = (browseID, params.isEmpty ? nil : params)
-                break
-            }
+        if exploreCategoryEndpoints.isEmpty {
+            _ = await refreshExploreShelves()
         }
+        let matchedEndpoint = exploreCategoryEndpoints[key] ?? exploreCategoryEndpoints[key.lowercased()]
         guard let endpoint = matchedEndpoint else { throw MusicProviderError.unsupported }
         let initial = try await client.browse(endpoint.browseID, params: endpoint.params, ttl: 60)
         var browseBody: [String: Any] = ["browseId": endpoint.browseID]
@@ -1257,6 +1317,10 @@ final class YouTubeMusicPlatform: MusicPlatform,
 
     // MARK: - PlatformLyrics & PlatformComments
 
+    private func fetchAndroidLyricsOptional(browseID: String) async -> [String: Any]? {
+        try? await client.browse(browseID, ttl: 120, clientKind: .androidMusic)
+    }
+
     func lyric(for song: ProviderSong) async throws -> LyricResponse {
         let next = try await watchNext(videoID: song.platformHandle, playlistID: nil)
         let browseID = YouTubeMusicParser.watchTabID(next, kind: "LYRICS")
@@ -1264,12 +1328,11 @@ final class YouTubeMusicPlatform: MusicPlatform,
             return LyricResponse(lrc: nil, tlyric: nil, romalrc: nil, yrc: nil, ytlrc: nil,
                                  yromalrc: nil, lyricUser: nil, transUser: nil, nolyric: true, uncollected: nil)
         }
-        let web = try await client.browse(browseID, ttl: 120)
-        var timed: [String: Any]?
-        if YouTubeMusicParser.first(web["contents"], keys: "timedLyricsModel") == nil {
-            // Unauthenticated ANDROID_MUSIC browse yields synced timedLyricsModel when available.
-            timed = try? await client.browse(browseID, ttl: 120, clientKind: .androidMusic)
-        }
+        // Fetch WEB_REMIX and unauthenticated ANDROID_MUSIC synced lyrics concurrently.
+        async let webTask = client.browse(browseID, ttl: 120)
+        async let timedTask = fetchAndroidLyricsOptional(browseID: browseID)
+        let web = try await webTask
+        let timed = await timedTask
         return YouTubeMusicParser.parseLyrics(web: web, timed: timed)
     }
 
@@ -1284,7 +1347,7 @@ final class YouTubeMusicPlatform: MusicPlatform,
             }
         let reloadCont = (((pane?["continuations"] as? [Any])?.first as? [String: Any])?["reloadContinuationData"] as? [String: Any])?["continuation"] as? String
         guard let reloadCont, !reloadCont.isEmpty else {
-            return try PlatformCatalogStore.commentsPage([], total: 0, offset: offset)
+            return PlatformCatalogStore.commentsPage([], total: 0, offset: offset)
         }
 
         var initial = try await client.read(path: "next", body: ["continuation": reloadCont], ttl: 30)
@@ -1314,6 +1377,6 @@ final class YouTubeMusicPlatform: MusicPlatform,
         }
         let slice = Array(allComments.dropFirst(max(0, offset)).prefix(limit))
         let total = totalFromHeader ?? (more ? offset + slice.count + limit : allComments.count)
-        return try PlatformCatalogStore.commentsPage(slice, total: total, offset: offset)
+        return PlatformCatalogStore.commentsPage(slice, total: total, offset: offset)
     }
 }

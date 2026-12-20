@@ -1,4 +1,58 @@
+import Combine
 import SwiftUI
+
+/// Focused playback slice for `NowPlayingView`. Subscribes directly to the
+/// properties `NowPlayingView` renders (excluding `volume`, `isBuffering`,
+/// `duration`, `activePanel`, etc.) so dragging the volume slider never
+/// rebuilds the full now-playing view tree.
+@MainActor
+private final class NowPlayingViewState: ObservableObject {
+    static let shared = NowPlayingViewState()
+
+    @Published private(set) var currentTrack: Track?
+    @Published private(set) var isPlaying: Bool
+    @Published private(set) var showNowPlaying: Bool
+    @Published private(set) var lyrics: ParsedLyrics?
+    @Published private(set) var lyricsLoadFailed: Bool
+    #if os(iOS)
+    @Published private(set) var isFMMode: Bool
+    @Published private(set) var repeatMode: RepeatMode
+    @Published private(set) var activeQueueCount: Int
+    @Published private(set) var currentIndex: Int
+    #endif
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let player = PlayerService.shared
+        currentTrack = player.currentTrack
+        isPlaying = player.isPlaying
+        showNowPlaying = player.showNowPlaying
+        lyrics = player.lyrics
+        lyricsLoadFailed = player.lyricsLoadFailed
+        #if os(iOS)
+        isFMMode = player.isFMMode
+        repeatMode = player.repeatMode
+        activeQueueCount = player.activeQueue.count
+        currentIndex = player.currentIndex
+        #endif
+
+        player.$currentTrack.removeDuplicates().assign(to: &$currentTrack)
+        player.$isPlaying.removeDuplicates().assign(to: &$isPlaying)
+        player.$showNowPlaying.removeDuplicates().assign(to: &$showNowPlaying)
+        player.$lyrics.removeDuplicates().assign(to: &$lyrics)
+        player.$lyricsLoadFailed.removeDuplicates().assign(to: &$lyricsLoadFailed)
+        #if os(iOS)
+        player.$isFMMode.removeDuplicates().assign(to: &$isFMMode)
+        player.$repeatMode.removeDuplicates().assign(to: &$repeatMode)
+        player.$currentIndex.removeDuplicates().assign(to: &$currentIndex)
+        Publishers.CombineLatest3(player.$queue, player.$shuffledQueue, player.$shuffleEnabled)
+            .map { queue, shuffled, isShuffled in (isShuffled ? shuffled : queue).count }
+            .removeDuplicates()
+            .assign(to: &$activeQueueCount)
+        #endif
+    }
+}
 
 #if os(iOS)
 // SPDX-License-Identifier: GPL-3.0-only
@@ -39,8 +93,8 @@ struct NowPlayingView: View {
     let onOpenDestination: (Destination) -> Void
     let backgroundColorScheme: ColorScheme
 
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
+    private var player: PlayerService { .shared }
+    @ObservedObject private var playerState = NowPlayingViewState.shared
     @EnvironmentObject private var settings: SettingsManager
     #if os(macOS)
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
@@ -127,28 +181,30 @@ struct NowPlayingView: View {
         #endif
         #if os(iOS)
         .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openTrackDestination(.downloaded) },
-            enabled: player.showNowPlaying))
-        .modifier(MeteredDownloadAlert(enabled: player.showNowPlaying))
+            enabled: playerState.showNowPlaying))
+        .modifier(MeteredDownloadAlert(enabled: playerState.showNowPlaying))
         #endif
         #if os(iOS)
         .task(id: currentArtworkURL) {
             await loadArtwork()
         }
-        .task(id: player.currentTrack?.id) {
+        #endif
+        .task(id: playerState.currentTrack?.id) {
             await player.loadCurrentLyricsIfNeeded()
         }
-        .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
-                                     presented: player.showNowPlaying)) {
+        #if os(iOS)
+        .task(id: MotionCoverRequest(trackID: playerState.currentTrack?.id, enabled: motionCoverEnabled,
+                                     presented: playerState.showNowPlaying)) {
             // Browsing never triggers a lookup, and the cover stays in place
             // while the closing page animates away.
-            guard player.showNowPlaying else { return }
-            await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+            guard playerState.showNowPlaying else { return }
+            await motionCover.load(motionCoverEnabled ? playerState.currentTrack : nil)
         }
         #endif
-        .onChange(of: player.currentTrack?.id) { _ in
-            if playlistTrack != nil { playlistTrack = player.currentTrack }
+        .onChange(of: playerState.currentTrack?.id) { _ in
+            if playlistTrack != nil { playlistTrack = playerState.currentTrack }
             iPadComments = iPadPanel == .comments
-                ? player.currentTrack.map { SongCommentsStore(track: $0) } : nil
+                ? playerState.currentTrack.map { SongCommentsStore(track: $0) } : nil
         }
         #if os(macOS)
         .onExitCommand {
@@ -158,8 +214,8 @@ struct NowPlayingView: View {
     }
 
     private var hasLyricsColumn: Bool {
-        if let lyrics = player.lyrics, !lyrics.isEmpty { return true }
-        return player.lyrics == nil // still loading — keep layout stable
+        if let lyrics = playerState.lyrics, !lyrics.isEmpty { return true }
+        return playerState.lyrics == nil // still loading — keep layout stable
     }
 
     private func close() {
@@ -213,15 +269,15 @@ struct NowPlayingView: View {
         let immersive = false
         #endif
         // The flowing background rests while the motion cover hides it.
-        return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
-                                         colors: colors, playing: player.isPlaying && !immersive)
+        return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: playerState.currentTrack?.album.picUrl,
+                                         colors: colors, playing: playerState.isPlaying && !immersive)
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
                     // artwork shows a frame at once.
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                    NowPlayingMotionCover(cover: cover, playing: immersive && playerState.isPlaying && playerState.showNowPlaying,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
                         .animation(.easeInOut(duration: 0.45), value: immersive)
@@ -247,16 +303,16 @@ struct NowPlayingView: View {
     /// The artwork page is filled by the motion cover. Until its first frame
     /// is ready the still cover stays.
     private func showsMotionCover(size: CGSize) -> Bool {
-        motionCover.isReady(for: player.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
+        motionCover.isReady(for: playerState.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
     }
 
     private var currentArtworkURL: URL? {
-        player.currentTrack?.album.picUrl?.resizedImageURL(1536)
+        playerState.currentTrack?.album.picUrl?.resizedImageURL(1536)
     }
 
     private func loadArtwork() async {
         loadedArtworkColors = .fallback
-        guard let urlString = player.currentTrack?.album.picUrl,
+        guard let urlString = playerState.currentTrack?.album.picUrl,
               let url = currentArtworkURL else {
             loadedArtwork = CachedImageState()
             return
@@ -368,7 +424,7 @@ struct NowPlayingView: View {
                 usesPortraitHeaderSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                metadataWidth: max(0, width - 72 - 12 - (player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small)),
+                metadataWidth: max(0, width - 72 - 12 - (playerState.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small)),
                 onAddToPlaylist: togglePlaylistPanel
             )
             .frame(maxWidth: .infinity)
@@ -401,7 +457,7 @@ struct NowPlayingView: View {
             .onAppear {
                 if showsArtwork { registerPortraitControlsActivity() } else { restartPortraitControlsIdleTimer() }
             }
-            .onChange(of: player.showNowPlaying) { shown in
+            .onChange(of: playerState.showNowPlaying) { shown in
                 if shown { registerPortraitControlsActivity() }
             }
             .onChange(of: iPadPanel) { _ in registerPortraitControlsActivity() }
@@ -409,17 +465,17 @@ struct NowPlayingView: View {
             .onChange(of: usesPortraitLyricsInterface) { usesLyrics in
                 // A track change clears lyrics while the next ones load; keep
                 // collapsed controls hidden then. Reveal only for a song without lyrics.
-                if usesLyrics || player.lyrics == nil {
+                if usesLyrics || playerState.lyrics == nil {
                     restartPortraitControlsIdleTimer()
                 } else {
                     registerPortraitControlsActivity()
                 }
             }
-            .onChange(of: player.currentTrack?.id) { _ in restartPortraitControlsIdleTimer() }
-            .onChange(of: player.isPlaying) { _ in registerPortraitControlsActivity() }
+            .onChange(of: playerState.currentTrack?.id) { _ in restartPortraitControlsIdleTimer() }
+            .onChange(of: playerState.isPlaying) { _ in registerPortraitControlsActivity() }
             .onChange(of: playerVoiceOverEnabled) { _ in registerPortraitControlsActivity() }
             .task(id: portraitControlsActivityGeneration) {
-                guard !showsArtwork, player.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
+                guard !showsArtwork, playerState.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
                       !playerVoiceOverEnabled, !portraitControlsInteractionActive else { return }
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
@@ -441,8 +497,8 @@ struct NowPlayingView: View {
         // artwork switches straight to a panel and back, never via the lyrics.
         let contentPage = currentContentPage
         let displayedPage = showsArtwork ? portraitPageBehindArtwork : contentPage
-        let trackID = player.currentTrack?.id
-        let lyricsPrepared = !showsFullControls || player.lyrics?.isEmpty != false
+        let trackID = playerState.currentTrack?.id
+        let lyricsPrepared = !showsFullControls || playerState.lyrics?.isEmpty != false
             || portraitPreparedLyricsTrackID == trackID
         return ZStack(alignment: .bottom) {
             // Keep the lyric viewport alive across artwork toggles. Recreating
@@ -638,15 +694,15 @@ struct NowPlayingView: View {
     private func portraitSharedArtwork(expanded: Bool, headerLeading: CGFloat) -> some View {
         if portraitArtworkPageFrame.width > 0 {
             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
-            let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+            let pausedInset = expanded && !playerState.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
-            let motionReady = motionCover.isReady(for: player.currentTrack)
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
+            let motionReady = motionCover.isReady(for: playerState.currentTrack)
+            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: playerState.isPlaying)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
-                           value: player.isPlaying)
+                           value: playerState.isPlaying)
                 // The motion cover takes over the page; the still cover comes
                 // back as it travels to the lyrics header.
                 .opacity(expanded && motionReady ? 0 : 1)
@@ -658,7 +714,7 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
-        if let album = player.currentTrack?.album, album.id != 0 {
+        if let album = playerState.currentTrack?.album, album.id != 0 {
             Button {
                 openTrackDestination(.album(album.id))
             } label: {
@@ -678,11 +734,11 @@ struct NowPlayingView: View {
     }
 
     private var portraitMetadataActionsWidth: CGFloat {
-        player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
+        playerState.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
     }
 
     private var usesPortraitLyricsInterface: Bool {
-        iPadPanel == .lyrics && playlistTrack == nil && player.lyrics?.isEmpty == false
+        iPadPanel == .lyrics && playlistTrack == nil && playerState.lyrics?.isEmpty == false
     }
 
     private func portraitControlsWidth(availableWidth: CGFloat) -> CGFloat {
@@ -761,7 +817,7 @@ struct NowPlayingView: View {
         if visible {
             registerPortraitControlsActivity()
         } else {
-            guard player.isPlaying, usesPortraitLyricsInterface, !playerVoiceOverEnabled,
+            guard playerState.isPlaying, usesPortraitLyricsInterface, !playerVoiceOverEnabled,
                   !portraitControlsCollapsed, !portraitControlsInteractionActive else { return }
             portraitControlsActivityGeneration &+= 1
             withAnimation(portraitInterfaceAnimation(duration: 0.34)) {
@@ -777,13 +833,13 @@ struct NowPlayingView: View {
             Spacer(minLength: 12)
             HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
-                    if let track = player.currentTrack, iPadComments?.trackID != track.id {
+                    if let track = playerState.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil
                 }
-                .disabled(player.currentTrack == nil)
+                .disabled(playerState.currentTrack == nil)
                 iPadPanelButton("list.bullet", label: "待播清单", selected: iPadPanel == .queue && playlistTrack == nil) {
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
@@ -839,7 +895,7 @@ struct NowPlayingView: View {
                     .id(track.id)
                     .transition(.opacity)
             case .comments:
-                if let track = player.currentTrack, let comments = iPadComments,
+                if let track = playerState.currentTrack, let comments = iPadComments,
                    comments.trackID == track.id {
                     SongCommentsColumn(track: track, model: comments)
                         .id(track.id)
@@ -859,7 +915,7 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private var lyricsPanelContent: some View {
-        if hasLyricsColumn || player.lyrics?.isInstrumental == true {
+        if hasLyricsColumn || playerState.lyrics?.isInstrumental == true {
             lyricsColumn
         } else {
             VStack(spacing: Theme.Spacing.control) {
@@ -1036,13 +1092,13 @@ struct NowPlayingView: View {
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
         HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
-                    if let track = player.currentTrack, iPadComments?.trackID != track.id {
+                    if let track = playerState.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil
                 }
-                .disabled(player.currentTrack == nil)
+                .disabled(playerState.currentTrack == nil)
                 iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil) {
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
@@ -1071,7 +1127,7 @@ struct NowPlayingView: View {
     }
 
     private func togglePlaylistPanel() {
-        playlistTrack = playlistTrack == nil ? player.currentTrack : nil
+        playlistTrack = playlistTrack == nil ? playerState.currentTrack : nil
     }
 
     private var iPadLyricsAnnotationButtons: some View {
@@ -1105,14 +1161,14 @@ struct NowPlayingView: View {
     }
 
     private var hasLyricsRomaji: Bool {
-        player.lyrics?.lines.contains { line in
+        playerState.lyrics?.lines.contains { line in
             guard let romaji = line.romaji else { return false }
             return !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         } == true
     }
 
     private var hasLyricsTranslation: Bool {
-        player.lyrics?.lines.contains { line in
+        playerState.lyrics?.lines.contains { line in
             guard let translation = line.translation else { return false }
             return !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         } == true
@@ -1193,22 +1249,7 @@ struct NowPlayingView: View {
 
     private func volumeControl(rowHeight: CGFloat,
                                trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight) -> some View {
-        HStack(spacing: Theme.Spacing.control) {
-            Image(systemName: "speaker.fill").font(.system(size: 13))
-            #if os(iOS) && !targetEnvironment(simulator)
-            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true).frame(height: rowHeight)
-            #else
-            // The simulator has no system volume route (MPVolumeView shows
-            // "No Volume Available"), so drive the in-app gain there instead.
-            PlayerSlider(fraction: Double(player.volume), trackHeight: trackHeight,
-                         onChanged: { player.volume = Float($0) },
-                         onEnded: { player.volume = Float($0) })
-                .frame(height: rowHeight)
-            PlayerVolumeIcon(volume: Double(player.volume))
-            #endif
-        }
-        .foregroundStyle(.white.opacity(0.6))
-        .frame(height: rowHeight)
+        NowPlayingVolumeControl(rowHeight: rowHeight, trackHeight: trackHeight)
     }
 
     private func desktopRegularLayout(size: CGSize) -> some View {
@@ -1259,7 +1300,7 @@ struct NowPlayingView: View {
                              swipesTracks: Bool = false) -> some View {
         Group {
             #if os(iOS)
-            if swipesTracks, player.currentTrack != nil {
+            if swipesTracks, playerState.currentTrack != nil {
                 swipeableArtwork(size: size, cornerRadius: cornerRadius)
             } else {
                 tappableArtwork(size: size, cornerRadius: cornerRadius)
@@ -1273,11 +1314,11 @@ struct NowPlayingView: View {
     #if os(iOS)
     /// Landscape artwork: swipe left/right to skip, tap to open the album.
     private func swipeableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
-        let album = player.currentTrack?.album
+        let album = playerState.currentTrack?.album
         let opensAlbum = album.map { $0.id != 0 && !$0.name.isEmpty } ?? false
         let canGoPrevious = PlaybackAdvancePlan.previousIndex(
-            queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
-            isFM: player.isFMMode, repeatMode: player.repeatMode) != nil
+            queueCount: playerState.activeQueueCount, currentIndex: playerState.currentIndex,
+            isFM: playerState.isFMMode, repeatMode: playerState.repeatMode) != nil
         return NowPlayingArtworkSwipe(
             cardWidth: size,
             canGoPrevious: canGoPrevious,
@@ -1295,7 +1336,7 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func tappableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
         Group {
-            if let album = player.currentTrack?.album, album.id != 0, !album.name.isEmpty {
+            if let album = playerState.currentTrack?.album, album.id != 0, !album.name.isEmpty {
                 Button {
                     openTrackDestination(.album(album.id))
                 } label: {
@@ -1329,18 +1370,18 @@ struct NowPlayingView: View {
         .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
-        .scaleEffect(player.isPlaying ? 1 : 0.95)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        .scaleEffect(playerState.isPlaying ? 1 : 0.95)
+        .animation(AppAnimation.bouncy, value: playerState.isPlaying)
     }
 
     // MARK: - Lyrics column
 
     @ViewBuilder
     private var lyricsColumn: some View {
-        if let lyrics = player.lyrics, !lyrics.isEmpty {
+        if let lyrics = playerState.lyrics, !lyrics.isEmpty {
             AppleMusicLyricsColumn(lyrics: lyrics)
-                .id(player.currentTrack?.id)
-        } else if player.lyrics?.isInstrumental == true {
+                .id(playerState.currentTrack?.id)
+        } else if playerState.lyrics?.isInstrumental == true {
             VStack(spacing: 10) {
                 Image(systemName: "music.quarternote.3")
                     .font(.system(size: 36, weight: .light))
@@ -1350,14 +1391,13 @@ struct NowPlayingView: View {
                     .foregroundStyle(.white.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if player.lyrics != nil {
+        } else if playerState.lyrics != nil {
             Text("暂无歌词")
                 .foregroundStyle(.white.opacity(0.6))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: Theme.Spacing.control) {
-                #if os(iOS)
-                if player.lyricsLoadFailed {
+                if playerState.lyricsLoadFailed {
                     Text("歌词加载失败")
                         .foregroundStyle(.white.opacity(0.6))
                     Button("重新加载") {
@@ -1368,15 +1408,39 @@ struct NowPlayingView: View {
                 } else {
                     ProgressView().controlSize(.small).tint(.white)
                 }
-                #else
-                ProgressView().controlSize(.small).tint(.white)
-                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
 
+}
+
+/// Isolated volume rail for `NowPlayingView` so dragging volume only redraws
+/// this control rather than rebuilding the entire now-playing hierarchy.
+private struct NowPlayingVolumeControl: View {
+    let rowHeight: CGFloat
+    let trackHeight: CGFloat
+    @ObservedObject private var volumeState = PlayerVolumeState.shared
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.control) {
+            Image(systemName: "speaker.fill").font(.system(size: 13))
+            #if os(iOS) && !targetEnvironment(simulator)
+            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true).frame(height: rowHeight)
+            #else
+            // The simulator has no system volume route (MPVolumeView shows
+            // "No Volume Available"), so drive the in-app gain there instead.
+            PlayerSlider(fraction: Double(volumeState.volume), trackHeight: trackHeight,
+                         onChanged: { PlayerService.shared.volume = Float($0) },
+                         onEnded: { PlayerService.shared.volume = Float($0) })
+                .frame(height: rowHeight)
+            PlayerVolumeIcon(volume: Double(volumeState.volume))
+            #endif
+        }
+        .foregroundStyle(.white.opacity(0.6))
+        .frame(height: rowHeight)
+    }
 }
 
 
@@ -1478,7 +1542,6 @@ private struct ActiveKaraokeLyricText: View {
 
 private struct NowPlayingTrackInfoRow: View {
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
     @Environment(\.playlistPanelSelected) private var playlistPanelSelected
     @State private var showAddToPlaylist = false
     let onOpenDestination: (Destination) -> Void
@@ -1588,11 +1651,8 @@ struct NowPlayingTrackMoreMenu: View {
     var compactButtonSize: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
-    @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var mode = AggregateMode.shared
 
     #if os(macOS)
-    @EnvironmentObject private var settings: SettingsManager
     @State private var showsMorePopover = false
     #endif
 
@@ -1614,10 +1674,6 @@ struct NowPlayingTrackMoreMenu: View {
                         player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
                         showsMorePopover = false
                     } label: { Label("歌词", systemImage: "quote.bubble") }
-                    Button {
-                        settings.showDesktopLyrics.toggle()
-                        showsMorePopover = false
-                    } label: { Label("桌面歌词", systemImage: "inset.filled.bottomthird.square") }
                     Button {
                         player.activePanel = player.activePanel == .queue ? nil : .queue
                         showsMorePopover = false
@@ -1691,13 +1747,23 @@ struct NowPlayingTrackMoreMenu: View {
         Divider()
         if track.album.id != 0 {
             let album = track.album
-            Button { onOpenDestination?(.album(album.id)) } label: {
+            Button {
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+                onOpenDestination?(.album(album.id))
+            } label: {
                 Label("前往专辑：" + album.name, systemImage: "music.note.list")
             }
         }
         Menu {
             ForEach(track.artists.filter { $0.id != 0 }) { artist in
-                Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
+                Button(artist.name) {
+                    #if os(macOS)
+                    showsMorePopover = false
+                    #endif
+                    onOpenDestination?(.artist(artist.id))
+                }
             }
         } label: { Label("前往歌手", systemImage: "music.mic") }
         Divider()
@@ -1713,14 +1779,16 @@ struct NowPlayingTrackMoreMenu: View {
             playbackControls
             Divider()
         }
-        Button {
-            Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
-            ToastCenter.shared.show(String(localized: "链接已复制"))
-            #if os(macOS)
-            showsMorePopover = false
-            #endif
-        } label: {
-            Label("复制链接", systemImage: "link")
+        if let url = track.musicShareURL {
+            Button {
+                Platform.copyToPasteboard(string: url.absoluteString)
+                ToastCenter.shared.show(String(localized: "链接已复制"))
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
         }
 
         #if os(iOS)

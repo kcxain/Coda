@@ -163,7 +163,7 @@ actor AudioCache {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
         guard entry.metadata.requestedQuality == requestedQuality else { return nil }
         guard !requiresServedQuality || Self.serves(entry.metadata.servedQuality, requestedQuality) else { return nil }
-        try touch(entry.fileURL)
+        try touch(entry.fileURL, trackID: trackID)
         return entry
     }
 
@@ -177,7 +177,7 @@ actor AudioCache {
     func entry(for trackID: Int, goal: QualityRace.Goal, now: Date = Date()) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID),
               Self.satisfies(entry.metadata, goal: goal, now: now) else { return nil }
-        try touch(entry.fileURL)
+        try touch(entry.fileURL, trackID: trackID)
         return entry
     }
 
@@ -212,7 +212,7 @@ actor AudioCache {
 
     func fallbackEntry(for trackID: Int) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
-        try touch(entry.fileURL)
+        try touch(entry.fileURL, trackID: trackID)
         return entry
     }
 
@@ -470,41 +470,12 @@ actor AudioCache {
     }
 
     private func loadEntry(trackID: Int) throws -> AudioCacheEntry? {
-        try ensureDirectories()
-        let metadataURL = metadataURL(for: trackID)
-        guard fileManager.fileExists(atPath: metadataURL.path) else { return nil }
-        let metadata: AudioCacheMetadata
-        do {
-            metadata = try JSONDecoder().decode(
-                AudioCacheMetadata.self,
-                from: Data(contentsOf: metadataURL)
-            )
-        } catch {
-            try fileManager.removeItem(at: metadataURL)
-            print("Audio cache removed invalid metadata for track \(trackID): \(error)")
-            return nil
-        }
-        guard metadata.trackID == trackID else {
-            try fileManager.removeItem(at: metadataURL)
-            print("Audio cache removed metadata stored under the wrong track id: \(trackID)")
-            return nil
-        }
-        let fileURL: URL
-        do {
-            fileURL = try completedFileURL(for: metadata)
-        } catch {
-            try fileManager.removeItem(at: metadataURL)
-            print("Audio cache removed invalid metadata for track \(trackID): \(error)")
-            return nil
-        }
-        guard fileManager.fileExists(atPath: fileURL.path) else {
-            try fileManager.removeItem(at: metadataURL)
-            return nil
-        }
-        let entry = AudioCacheEntry(fileURL: fileURL, metadata: metadata)
-        guard try fileSize(of: fileURL) == metadata.byteCount else {
-            try removeEntry(entry)
-            print("Audio cache removed an incomplete file for track \(trackID).")
+        let map = try ensureIndex()
+        guard let indexed = map[trackID] else { return nil }
+        let entry = indexed.entry
+        guard fileManager.fileExists(atPath: entry.fileURL.path),
+              (try? fileSize(of: entry.fileURL)) == entry.metadata.byteCount else {
+            try? removeEntry(entry)
             return nil
         }
         return entry
@@ -584,10 +555,12 @@ actor AudioCache {
         return value.lowercased()
     }
 
-    private func touch(_ fileURL: URL) throws {
+    private func touch(_ fileURL: URL, trackID: Int? = nil) throws {
         let now = Date()
         try fileManager.setAttributes([.modificationDate: now], ofItemAtPath: fileURL.path)
-        if let existing = index?.first(where: { $0.value.entry.fileURL == fileURL }) {
+        if let trackID {
+            index?[trackID]?.modifiedAt = now
+        } else if let existing = index?.first(where: { $0.value.entry.fileURL == fileURL }) {
             index?[existing.key]?.modifiedAt = now
         }
     }

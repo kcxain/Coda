@@ -22,12 +22,16 @@ struct BiMap<Left, Right> where Left: Hashable, Right: Hashable {
         leftToRight.lazy.map(\.value)
     }
 
+    mutating func removeAll() {
+        leftToRight.removeAll()
+        rightToLeft.removeAll()
+    }
+
     subscript(_ left: Left) -> Right? {
         get { leftToRight[left] }
         set {
             guard let newValue = newValue else {
                 guard let right = leftToRight[left] else {
-                    assertionFailure("inconsistency error: no right value found for left key")
                     return
                 }
                 leftToRight.removeValue(forKey: left)
@@ -44,7 +48,6 @@ struct BiMap<Left, Right> where Left: Hashable, Right: Hashable {
         set {
             guard let newValue = newValue else {
                 guard let left = rightToLeft[right] else {
-                    assertionFailure("inconsistency error: no left value found for right key")
                     return
                 }
                 leftToRight.removeValue(forKey: left)

@@ -140,9 +140,13 @@ private struct PhoneLoginForm: View {
                     #if os(iOS)
                     .keyboardType(.numberPad).textContentType(.oneTimeCode)
                     #endif
-                // Recomputed every second, so it keeps time while the app was away.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    sendButton(wait: login.resendDate.map { Int($0.timeIntervalSince(context.date).rounded(.up)) } ?? 0)
+                // Only tick while an active resend countdown is running; never run an idle 1 Hz timer.
+                if let resendDate = login.resendDate, resendDate > Date() {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        sendButton(wait: max(0, Int(resendDate.timeIntervalSince(context.date).rounded(.up))))
+                    }
+                } else {
+                    sendButton(wait: 0)
                 }
             }
             .loginFieldChrome()

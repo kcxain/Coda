@@ -13,8 +13,6 @@ public protocol AudioStreamSourceDelegate: AnyObject {
     func errorOccurred(source: CoreAudioStreamSource, error: Error)
     /// Indicates end of file has occurred
     func endOfFileOccurred(source: CoreAudioStreamSource)
-    /// Indicates metadata read from stream
-    func metadataReceived(data: [String: String])
 }
 
 public protocol CoreAudioStreamSource: AnyObject {
@@ -45,7 +43,4 @@ public protocol CoreAudioStreamSource: AnyObject {
     var underlyingQueue: DispatchQueue { get }
 }
 
-protocol AudioStreamSource: CoreAudioStreamSource {
-    /// A `MetadataStreamSource` object that handles the metadata parsing
-    var metadataStreamProcessor: MetadataStreamSource { get }
-}
+protocol AudioStreamSource: CoreAudioStreamSource {}

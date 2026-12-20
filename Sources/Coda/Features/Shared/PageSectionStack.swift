@@ -81,11 +81,13 @@ private struct PageSectionHost<Content: View>: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PageSectionView {
         let view = PageSectionView(kind: kind, estimatedHeight: estimatedHeight)
+        view.tabVisibility = context.environment.tabVisibility
         view.update(hosted(context))
         return view
     }
 
     func updateNSView(_ view: PageSectionView, context: Context) {
+        view.tabVisibility = context.environment.tabVisibility
         view.update(hosted(context))
     }
 
@@ -114,6 +116,13 @@ private final class PageSectionView: NSHostingView<AnyView> {
     private var measured: CGSize?
     private var content: AnyView?
     private(set) var isBuilt = false
+    weak var tabVisibility: TabVisibility? {
+        didSet {
+            if tabVisibility !== oldValue, let tabVisibility {
+                loader?.attachTabVisibility(tabVisibility)
+            }
+        }
+    }
     private weak var loader: PageSectionLoader?
 
     init(kind: String?, estimatedHeight: CGFloat) {
@@ -181,6 +190,7 @@ private final class PageSectionView: NSHostingView<AnyView> {
         loader = nil
         guard window != nil, let scrollView = enclosingScrollView else { return }
         loader = .attached(to: scrollView)
+        if let tabVisibility { loader?.attachTabVisibility(tabVisibility) }
         loader?.add(self)
     }
 
@@ -235,7 +245,24 @@ private final class PageSectionLoader: NSObject {
     }
 
     private var visibilityObserver: AnyCancellable?
+    private var tabVisibilityObserver: AnyCancellable?
+    private weak var tabVisibility: TabVisibility?
     private var hiddenUnloadTask: Task<Void, Never>?
+
+    private var isTabVisible: Bool { tabVisibility?.isVisible.value ?? true }
+    private var isEffectivelyVisible: Bool { MainWindowVisibility.shared.isVisible && isTabVisible }
+
+    func attachTabVisibility(_ visibility: TabVisibility) {
+        guard tabVisibility !== visibility else { return }
+        tabVisibility = visibility
+        tabVisibilityObserver = visibility.isVisible
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleVisibilityChange() }
+            }
+    }
 
     private init(scrollView: NSScrollView) {
         self.scrollView = scrollView
@@ -256,12 +283,13 @@ private final class PageSectionLoader: NSObject {
     deinit {
         hiddenUnloadTask?.cancel()
         visibilityObserver?.cancel()
+        tabVisibilityObserver?.cancel()
     }
 
     private func handleVisibilityChange() {
         hiddenUnloadTask?.cancel()
-        if MainWindowVisibility.shared.isVisible {
-            // Ensure visible sections are unhidden immediately when window returns.
+        if isEffectivelyVisible {
+            // Ensure visible sections are unhidden immediately when both window and tab are visible.
             for section in sections.allObjects {
                 guard let distance = distance(to: section) else { continue }
                 if distance <= Self.showDistance {
@@ -269,8 +297,10 @@ private final class PageSectionLoader: NSObject {
                     section.setOffscreen(false)
                 }
             }
+            schedule()
             return
         }
+        guard !MainWindowVisibility.shared.isVisible else { return }
         // After 10s occluded/hidden, unload built sections to reclaim CA/IOSurface/AttributeGraph/CGImage memory.
         hiddenUnloadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(10))
@@ -290,11 +320,13 @@ private final class PageSectionLoader: NSObject {
     func remove(_ section: PageSectionView) { sections.remove(section) }
 
     func buildIfVisible(_ section: PageSectionView) {
+        guard isEffectivelyVisible else { return }
         if let distance = distance(to: section), distance <= 0 { section.build() }
         schedule()
     }
 
     @objc private func pageMoved() {
+        guard isEffectivelyVisible else { return }
         lastMove = ProcessInfo.processInfo.systemUptime
         for section in sections.allObjects {
             guard let distance = distance(to: section) else { continue }
@@ -305,7 +337,7 @@ private final class PageSectionLoader: NSObject {
     }
 
     private func schedule() {
-        guard !isScheduled else { return }
+        guard !isScheduled, isEffectivelyVisible else { return }
         isScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
@@ -317,6 +349,7 @@ private final class PageSectionLoader: NSObject {
     func isVisible(_ section: PageSectionView) -> Bool { distance(to: section).map { $0 <= 0 } ?? true }
 
     private func prepareNext() {
+        guard isEffectivelyVisible else { return }
         guard ProcessInfo.processInfo.systemUptime - lastMove > 0.15 else { return schedule() }
         var next: (section: PageSectionView, distance: CGFloat)?
         for section in sections.allObjects {
@@ -324,7 +357,7 @@ private final class PageSectionLoader: NSObject {
             if section.isBuilt {
                 section.setOffscreen(distance > Self.showDistance)
                 if distance > Self.keepDistance { section.unload() }
-            } else if MainWindowVisibility.shared.isVisible, distance <= Self.buildDistance, distance < next?.distance ?? .infinity {
+            } else if isEffectivelyVisible, distance <= Self.buildDistance, distance < next?.distance ?? .infinity {
                 next = (section, distance)
             }
         }

@@ -195,7 +195,6 @@ final class SettingsManager: ObservableObject {
         /// Removed settings from older builds, deleted at launch.
         static let legacySourceKeys = ["settings.enableUnblock", "settings.enabledUnblockSources"]
         static let autoCheckUpdates = "settings.autoCheckUpdates"
-        static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
         /// Removed with the old macOS AutoMix stack, deleted at launch.
         static let legacyAutoMixKeys = [
@@ -208,7 +207,6 @@ final class SettingsManager: ObservableObject {
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
-        static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
@@ -399,11 +397,6 @@ final class SettingsManager: ObservableObject {
     /// (yrc) lyrics; falls back to line highlighting when it doesn't.
     @Published private(set) var verbatimLyrics = true
 
-    /// Floating desktop lyrics window (LyricsX-style).
-    @Published var showDesktopLyrics: Bool {
-        didSet { RunLog.setting("桌面歌词", oldValue, showDesktopLyrics); UserDefaults.standard.set(showDesktopLyrics, forKey: Keys.desktopLyrics) }
-    }
-
     /// The AutoMix master switch (MeloX AutoMix, both platforms). Opt-in:
     /// AutoMix analyzes the upcoming track's audio, which costs CPU and,
     /// for streamed tracks, an extra download.
@@ -435,12 +428,6 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("摇一摇切换横竖屏", oldValue, shakeToRotate); UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
     }
     #endif
-
-    /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
-    /// instead of the free-drag position (#48).
-    @Published var desktopLyricsCentered: Bool {
-        didSet { RunLog.setting("桌面歌词水平居中", oldValue, desktopLyricsCentered); UserDefaults.standard.set(desktopLyricsCentered, forKey: Keys.desktopLyricsCentered) }
-    }
 
     /// Whether Mac and iPad wide windows present supported library/song pages in Cover Flow.
     /// Defaults to true and persists across launches; iPhone landscape always shows Cover Flow.
@@ -505,7 +492,6 @@ final class SettingsManager: ObservableObject {
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
-        showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
@@ -514,7 +500,6 @@ final class SettingsManager: ObservableObject {
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
-        desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(

@@ -8,6 +8,7 @@ struct PlaybackSource: Equatable, Sendable {
     /// File extension or container name, for the analyzer's staged copy.
     let format: String?
     var bufferDuration: TimeInterval = 8
+    var qualityHint: String? = nil
 }
 
 /// MeloX's playback engine on both platforms: two `AudioPlaybackDeck`s behind
@@ -95,12 +96,13 @@ final class AudioPlaybackEngine {
 
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
-              startTimeout: TimeInterval? = nil) async -> Bool {
+              startTimeout: TimeInterval? = nil, qualityHint: String? = nil) async -> Bool {
         controller.cancel(wantsPlayback: false)
         wantsPlayback = autoplay
         syncClock()
         let loaded = await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
-                                           bufferDuration: bufferDuration, startTimeout: startTimeout)
+                                           bufferDuration: bufferDuration, startTimeout: startTimeout,
+                                           qualityHint: qualityHint)
         if !loaded || !wantsPlayback { stopClock() }
         return loaded
     }
@@ -140,14 +142,20 @@ final class AudioPlaybackEngine {
         await controller.prepare(source, identifier: identifier, plan: plan,
                                  httpDataSink: httpDataSink, sampleSink: sampleSink)
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
+        syncClock()
     }
 
-    func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
+    func cancelAutoMix() {
+        controller.cancel(wantsPlayback: wantsPlayback)
+        syncClock()
+    }
 
     // MARK: Wiring
 
+    /// Only poll for a hand-over start while a prepared transition is waiting
+    /// to begin. When AutoMix is idle or off, zero timer wakeups run.
     private func syncClock() {
-        if wantsPlayback { startClock() } else { stopClock() }
+        if wantsPlayback && controller.needsStartMonitoring { startClock() } else { stopClock() }
     }
 
     private func stopClock() {
@@ -163,8 +171,16 @@ final class AudioPlaybackEngine {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
                 guard let self else { return }
+                guard self.controller.needsStartMonitoring else {
+                    self.stopClock()
+                    return
+                }
                 guard self.activeDeck.state == .playing else { continue }
                 self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
+                if !self.controller.needsStartMonitoring {
+                    self.stopClock()
+                    return
+                }
             }
         }
     }
@@ -205,7 +221,9 @@ final class AudioPlaybackEngine {
 
     private func bindController() {
         controller.onTransitionBegan = { [weak self] identifier, plan in
-            self?.onAutoMixTransitionBegan?(identifier, plan)
+            guard let self else { return }
+            self.syncClock()
+            self.onAutoMixTransitionBegan?(identifier, plan)
         }
         controller.onTransitionProgress = { [weak self] in self?.onAutoMixTransitionProgress?($0) }
         controller.onPlaybackHandoff = { [weak self] identifier in
@@ -215,11 +233,14 @@ final class AudioPlaybackEngine {
         }
         controller.onTransitionCompleted = { [weak self] identifier in
             guard let self else { return }
+            self.syncClock()
             self.onAutoMixTransitionCompleted?(identifier)
             self.onStateChanged?()
         }
         controller.onPreparationFailed = { [weak self] identifier, error in
-            self?.onAutoMixPreparationFailed?(identifier, error)
+            guard let self else { return }
+            self.syncClock()
+            self.onAutoMixPreparationFailed?(identifier, error)
         }
     }
 }

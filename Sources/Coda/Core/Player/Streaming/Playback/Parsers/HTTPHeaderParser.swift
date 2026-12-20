@@ -13,15 +13,9 @@ enum HeaderField {
     public static let contentRange = "Content-Range"
 }
 
-enum IcyHeaderField {
-    public static let icyMetaint = "icy-metaint"
-}
-
 struct HTTPHeaderParserOutput {
     let fileLength: Int
     let typeId: AudioFileTypeID
-    // Metadata Support
-    let metadataStep: Int
     let seekable: Bool
 
     var isMp4: Bool {
@@ -44,7 +38,7 @@ struct HTTPHeaderParser: HTTPHeaderParsing {
     typealias Output = HTTPHeaderParserOutput?
 
     func parse(input: HTTPURLResponse) -> HTTPHeaderParserOutput? {
-        guard let headers = input.allHeaderFields as? [String: String], headers.count > 2 else { return nil }
+        guard input.statusCode > 0 else { return nil }
 
         var typeId: UInt32 = 0
         if let contentType = input.mimeType {
@@ -68,19 +62,11 @@ struct HTTPHeaderParser: HTTPHeaderParsing {
             }
         }
 
-        var metadataStep = 0
-        if let icyMetaint = value(forHTTPHeaderField: IcyHeaderField.icyMetaint, in: input),
-           let intValue = Int(icyMetaint)
-        {
-            metadataStep = intValue
-        }
-
         let acceptsRanges = value(forHTTPHeaderField: HeaderField.acceptRanges, in: input)?
             .lowercased().contains("bytes") == true
         return HTTPHeaderParserOutput(
             fileLength: fileLength,
             typeId: typeId,
-            metadataStep: metadataStep,
             seekable: input.statusCode == 206 || acceptsRanges
         )
     }

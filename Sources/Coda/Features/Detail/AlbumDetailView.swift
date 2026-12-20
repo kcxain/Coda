@@ -1,4 +1,34 @@
+import Combine
 import SwiftUI
+
+/// Focused download observer for `AlbumDetailView` so unrelated download jobs
+/// and byte-progress ticks never rebuild the album page.
+@MainActor
+private final class AlbumDownloadObserver: ObservableObject {
+    @Published private(set) var network: DownloadNetworkState
+    @Published private(set) var hasSavedCollection: Bool
+    private var cancellables: Set<AnyCancellable> = []
+
+    init(collectionID: String) {
+        let downloads = DownloadManager.shared
+        network = downloads.network
+        hasSavedCollection = !downloads.downloadedSongs(in: collectionID).isEmpty
+        downloads.$network
+            .removeDuplicates()
+            .sink { [weak self] in self?.network = $0 }
+            .store(in: &cancellables)
+        downloads.$offlineTracks
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let next = !DownloadManager.shared.downloadedSongs(in: collectionID).isEmpty
+                    if next != self.hasSavedCollection { self.hasSavedCollection = next }
+                }
+            }
+            .store(in: &cancellables)
+    }
+}
 
 struct AlbumDetailView: View {
     let albumID: Int
@@ -17,7 +47,12 @@ struct AlbumDetailView: View {
     @State private var filter = ""
     @State private var searchFocused = false
     @State private var isSubscribing = false
-    @ObservedObject private var downloads = DownloadManager.shared
+    @StateObject private var downloadState: AlbumDownloadObserver
+
+    init(albumID: Int) {
+        self.albumID = albumID
+        _downloadState = StateObject(wrappedValue: AlbumDownloadObserver(collectionID: "album:\(albumID)"))
+    }
 
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
@@ -43,18 +78,17 @@ struct AlbumDetailView: View {
     /// Only a collection with songs to show may replace the online page,
     /// otherwise an empty list would hide the error and its retry button.
     private var savedCollectionID: String? {
-        let id = "album:\(albumID)"
-        return downloads.downloadedSongs(in: id).isEmpty ? nil : id
+        downloadState.hasSavedCollection ? "album:\(albumID)" : nil
     }
 
     var body: some View {
         Group {
-            if let savedCollectionID, !downloads.network.connected || errorMessage != nil {
+            if let savedCollectionID, !downloadState.network.connected || errorMessage != nil {
                 DownloadedMusicView(collectionID: savedCollectionID)
             } else { onlineContent }
         }
         .panelRefresh(key: "album:\(albumID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") { force in
-            if downloads.network.connected || savedCollectionID == nil { await load(force: force) }
+            if downloadState.network.connected || savedCollectionID == nil { await load(force: force) }
         }
         .phoneCoverFlow(title: album?.name ?? "", tracks: displayedTracks, isLoading: isLoading && errorMessage == nil, cover: album?.picUrl, source: .album(albumID),
                         context: album.map { .album(id: albumID, name: $0.name) })
@@ -64,7 +98,7 @@ struct AlbumDetailView: View {
             }
         }
         .toolbar {
-            if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
+            if errorMessage != nil, downloadState.network.connected, album != nil || savedCollectionID != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("重试")
@@ -165,7 +199,7 @@ struct AlbumDetailView: View {
             otherAlbumPages.replace([], hasMore: false)
             otherAlbumArtistID = nil
         }
-        let key = "\(albumID):\(binding ?? "guest"):\(account.libraryRevision):\(downloads.network.connected)"
+        let key = "\(albumID):\(binding ?? "guest"):\(account.libraryRevision):\(downloadState.network.connected)"
         guard let ticket = refreshGate.begin(key: key, lifetime: 300, force: force) else { return }
         var success = false
         otherAlbumPages.invalidate()
@@ -268,6 +302,9 @@ struct AlbumDetailView: View {
                     }
                 }
             }
+            #if os(macOS)
+            .frame(minWidth: 420, minHeight: 320)
+            #endif
         }
     }
 

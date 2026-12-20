@@ -20,12 +20,15 @@ final class QQMusicClient: @unchecked Sendable {
     private var bootstrapTask: Task<QQDeviceInfo, Error>?
     private var renewTask: Task<Bool, Never>?
 
+    private static let maxCacheEntries = 128
+
     // Playback & validity caches
     private var detailCache: [String: (val: QQSongDetailInfo, exp: Date)] = [:]
     private var vkeyCache: [String: (val: VKeyAnswer, exp: Date)] = [:]
     private var slowHosts: [String: Date] = [:]
     private var rememberedHost: (base: String, exp: Date)?
     private var loginValidityCache: (key: String, val: MusicAccountValidity, exp: Date)?
+    private var cachedEncryptedUIN: (id: String, enc: String)?
 
     /// Dedicated ephemeral session (no URLCache; cookies set explicitly per call).
     private let session: URLSession = NativePlatformHTTP.makeEphemeralSession(
@@ -56,10 +59,14 @@ final class QQMusicClient: @unchecked Sendable {
     }
 
     func setCookies(_ newCookies: [String: String], resetRetry: Bool = true) {
+        let nextID = QQMusicAuth.uin(of: newCookies)
         stateLock.withLock {
             _cookies = newCookies
             if resetRetry { _renewalRetryAt = .distantPast }
             loginValidityCache = nil
+            if cachedEncryptedUIN?.id != nextID {
+                cachedEncryptedUIN = nil
+            }
         }
     }
 
@@ -68,6 +75,29 @@ final class QQMusicClient: @unchecked Sendable {
             detailCache.removeAll()
             vkeyCache.removeAll()
             slowHosts.removeAll()
+            rememberedHost = nil
+        }
+    }
+
+    func invalidateStream(songmid: String) {
+        guard !songmid.isEmpty else { return }
+        let needle = "|\(songmid)|"
+        stateLock.withLock {
+            vkeyCache = vkeyCache.filter { !$0.key.contains(needle) }
+            rememberedHost = nil
+        }
+    }
+
+    func cachedEncryptedID(for userID: String) -> String? {
+        stateLock.withLock {
+            cachedEncryptedUIN?.id == userID ? cachedEncryptedUIN?.enc : nil
+        }
+    }
+
+    func rememberEncryptedID(_ encryptedID: String, for userID: String) {
+        guard !userID.isEmpty, !encryptedID.isEmpty else { return }
+        stateLock.withLock {
+            cachedEncryptedUIN = (userID, encryptedID)
         }
     }
 
@@ -76,6 +106,7 @@ final class QQMusicClient: @unchecked Sendable {
             _cookies = [:]
             _renewalRetryAt = .distantPast
             loginValidityCache = nil
+            cachedEncryptedUIN = nil
         }
     }
 
@@ -514,6 +545,19 @@ final class QQMusicClient: @unchecked Sendable {
     // MARK: - Web ag-1 / AES-GCM Transport (Artist Follow)
 
     func webArtistCall(method: String, params: [String: Any], cred: QQCollectionCredential) async throws -> [String: Any] {
+        do {
+            return try await webArtistCallOnce(method: method, params: params, cred: cred)
+        } catch let error as QQMusicRPCError where error.isAuthRequired {
+            if await renewCredential(force: true),
+               let fresh = collectionCredential(),
+               fresh.id == cred.id, fresh.key != cred.key {
+                return try await webArtistCallOnce(method: method, params: params, cred: fresh)
+            }
+            throw error
+        }
+    }
+
+    private func webArtistCallOnce(method: String, params: [String: Any], cred: QQCollectionCredential) async throws -> [String: Any] {
         let currentCookies = cookies
         let extraNames = ["wxuin", "wxopenid", "p_uin", "p_skey", "skey", "eas_sid", "music_ignore_pskey", "login_type"]
         var parts = [cred.cookie, "tmeLoginType=\(cred.loginType)"]
@@ -844,7 +888,15 @@ final class QQMusicClient: @unchecked Sendable {
                 fileSizes: sizes
             )
             stateLock.withLock {
-                detailCache[cacheKey] = (val, Date().addingTimeInterval(30 * 60))
+                let now = Date()
+                if detailCache.count >= Self.maxCacheEntries {
+                    detailCache = detailCache.filter { $0.value.exp > now }
+                    while detailCache.count >= Self.maxCacheEntries,
+                          let oldest = detailCache.min(by: { $0.value.exp < $1.value.exp })?.key {
+                        detailCache.removeValue(forKey: oldest)
+                    }
+                }
+                detailCache[cacheKey] = (val, now.addingTimeInterval(30 * 60))
             }
             return val
         } catch {
@@ -1056,11 +1108,6 @@ final class QQMusicClient: @unchecked Sendable {
 
         let payload: [String: Any] = [
             "comm": comm,
-            "req": [
-                "module": "CDN.SrfCdnDispatchServer",
-                "method": "GetCdnDispatch",
-                "param": ["guid": guid, "calltype": 0, "userip": ""],
-            ],
             "req_0": req0,
         ]
 
@@ -1253,12 +1300,22 @@ final class QQMusicClient: @unchecked Sendable {
             ttl = 0
         }
         if ttl > 0 {
-            stateLock.withLock { vkeyCache[key] = (answer, Date().addingTimeInterval(ttl)) }
+            stateLock.withLock {
+                let now = Date()
+                if vkeyCache.count >= Self.maxCacheEntries {
+                    vkeyCache = vkeyCache.filter { $0.value.exp > now }
+                    while vkeyCache.count >= Self.maxCacheEntries,
+                          let oldest = vkeyCache.min(by: { $0.value.exp < $1.value.exp })?.key {
+                        vkeyCache.removeValue(forKey: oldest)
+                    }
+                }
+                vkeyCache[key] = (answer, now.addingTimeInterval(ttl))
+            }
         }
         return answer
     }
 
-    private func playbackOnce(songmid: String, mediaMid: String?, quality: AudioQuality) async -> PlaybackResolution {
+    private func playbackOnce(songmid: String, mediaMid: String?, quality: AudioQuality, knownDuration: TimeInterval = 0) async -> PlaybackResolution {
         // Fetch songDetail upfront (cached 30 min) when requesting high/master tiers or missing
         // mediaMid so `definitelyLacks` immediately skips non-existent Master/Atmos/Hi-Res tiers
         // instead of burning 2–3 futile GetEVkey RPC round-trips.
@@ -1293,7 +1350,7 @@ final class QQMusicClient: @unchecked Sendable {
             guard let q = QQAudioBRSpec.quality(ofBR: br, verified: resource.verifiedQuality, requested: quality) else {
                 continue
             }
-            if detail == nil, let task = detailTask {
+            if detail == nil, knownDuration <= 0, let task = detailTask {
                 detail = await task.value
                 detailTask = nil
             }
@@ -1314,14 +1371,15 @@ final class QQMusicClient: @unchecked Sendable {
             if best == nil || rank > bestRank { best = cand }
             if br == "RS01" && !resource.isEncrypted && q != .hires { continue }
             if br == "F000" && !resource.isEncrypted && q != .lossless && q != .hires { continue }
+            detailTask?.cancel()
             return PlaybackResolution(result: best, refusal: nil, loginIgnored: false)
         }
         detailTask?.cancel()
         return PlaybackResolution(result: best, refusal: best == nil ? refusal : nil, loginIgnored: loginIgnored)
     }
 
-    func resolvePlayback(songmid: String, mediaMid: String?, quality: AudioQuality) async -> PlaybackResolution {
-        let first = await playbackOnce(songmid: songmid, mediaMid: mediaMid, quality: quality)
+    func resolvePlayback(songmid: String, mediaMid: String?, quality: AudioQuality, knownDuration: TimeInterval = 0) async -> PlaybackResolution {
+        let first = await playbackOnce(songmid: songmid, mediaMid: mediaMid, quality: quality, knownDuration: knownDuration)
         if first.result != nil || !first.loginIgnored { return first }
         var reason = first.refusal
         if case .loginUnrecognized = reason?.kind {
@@ -1354,7 +1412,7 @@ final class QQMusicClient: @unchecked Sendable {
             return false
         }
         if shouldRenew, await renewCredential(force: true) {
-            return await playbackOnce(songmid: songmid, mediaMid: mediaMid, quality: quality)
+            return await playbackOnce(songmid: songmid, mediaMid: mediaMid, quality: quality, knownDuration: knownDuration)
         }
         return PlaybackResolution(result: nil, refusal: reason, loginIgnored: false)
     }

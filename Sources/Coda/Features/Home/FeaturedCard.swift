@@ -91,6 +91,35 @@ private struct FeaturedCoverArtwork: View {
         let image = imageState.image(for: url) ?? url.flatMap { ImageCache.shared.cachedImage(for: $0) }
         ZStack(alignment: .top) {
             fallbackColor
+            #if os(macOS)
+            if let image {
+                Image(platformImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: side, height: side)
+                    .clipped()
+            } else {
+                DefaultCachedImagePlaceholder()
+                    .frame(width: side, height: side)
+            }
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.52),
+                    .init(color: fallbackColor.opacity(0.88), location: 0.74),
+                    .init(color: fallbackColor, location: 0.80),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.55),
+                    .init(color: .black.opacity(0.45), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            #else
             if let image {
                 // The mirrored cover continues the artwork's own colors below its edge.
                 // Flattened once by FeaturedCardSurface; avoid nested drawingGroup textures.
@@ -125,6 +154,7 @@ private struct FeaturedCoverArtwork: View {
             }
             LinearGradient(stops: [.init(color: .clear, location: 0.55), .init(color: .black.opacity(0.42), location: 1)],
                            startPoint: .top, endPoint: .bottom)
+            #endif
         }
         .frame(width: FeaturedCard.width, height: FeaturedCard.height, alignment: .top)
         .task(id: url) {

@@ -213,7 +213,11 @@ struct TabSelectionPill: View {
 /// Shared floating glass material for the tab capsule.
 struct LegacyTabSurface: ViewModifier {
     func body(content: Content) -> some View {
+        #if os(macOS)
+        content.modifier(FloatingGlassSurface(shape: Capsule(), interactive: false))
+        #else
         content.modifier(FloatingGlassSurface(shape: Capsule(), interactive: true))
+        #endif
     }
 }
 
@@ -461,11 +465,13 @@ struct LandscapeChromeBar: View {
     /// page in a still transaction once its picture is held, which left the right
     /// capsule's pill jumping late while the left one slid.
     @State private var chosen: LandscapeShortcut?
+    #if os(iOS)
     @StateObject private var leadingEngine = LiquidGlassTabBarEngine()
     @StateObject private var trailingEngine = LiquidGlassTabBarEngine()
     /// The scheme each capsule's glass currently gives its content.
     @State private var leadingGlassScheme: ColorScheme?
     @State private var trailingGlassScheme: ColorScheme?
+    #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var shown: LandscapeShortcut? { chosen ?? current }
@@ -475,6 +481,31 @@ struct LandscapeChromeBar: View {
         GeometryReader { proxy in
             let effectiveWidth = maxWidth.map { min(proxy.size.width, $0) } ?? proxy.size.width
             let cell = Self.cellWidth(forBarWidth: effectiveWidth, adaptivePlayer: usesAdaptivePlayer)
+            #if os(macOS)
+            HStack(spacing: Self.spacing) {
+                MacLandscapeShortcutCapsule(
+                    items: LandscapeShortcut.leading,
+                    selection: shown,
+                    cellWidth: cell,
+                    onSelect: choose
+                )
+                if usesAdaptivePlayer {
+                    AdaptiveCapsulePlayerBar(transitionNamespace: transitionNamespace)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: transitionNamespace)
+                        .frame(maxWidth: .infinity)
+                }
+                MacLandscapeShortcutCapsule(
+                    items: LandscapeShortcut.trailing,
+                    selection: shown,
+                    cellWidth: cell,
+                    onSelect: choose
+                )
+            }
+            .frame(width: effectiveWidth)
+            .frame(maxWidth: .infinity)
+            #else
             ZStack {
                 // Layer 1: Liquid Glass surfaces & touch targets. Each capsule keeps its own glass:
                 // a shared container would take it from the player, the Now Playing zoom source.
@@ -527,6 +558,7 @@ struct LandscapeChromeBar: View {
             }
             .frame(width: effectiveWidth)
             .frame(maxWidth: .infinity)
+            #endif
         }
         .frame(height: Self.height)
         .padding(.horizontal, resolvedSideInset)
@@ -555,6 +587,74 @@ private enum LandscapeShortcutGroup {
     }
 }
 
+#if os(macOS)
+/// Native SwiftUI glass capsule for macOS navigation shortcuts (no Metal MTKViews or spring loops).
+private struct MacLandscapeShortcutCapsule: View {
+    let items: [LandscapeShortcut]
+    let selection: LandscapeShortcut?
+    let cellWidth: CGFloat
+    let onSelect: (LandscapeShortcut) -> Void
+
+    private var innerInset: CGFloat { LandscapeShortcutGroup.innerInset }
+
+    var body: some View {
+        let barHeight = LandscapeChromeBar.height
+        let itemHeight = barHeight - innerInset * 2
+        let metrics = LandscapeShortcutGroup.metrics(for: cellWidth)
+
+        HStack(spacing: 0) {
+            ForEach(items, id: \.self) { item in
+                MacLandscapeShortcutButton(
+                    item: item,
+                    isSelected: item == selection,
+                    cellWidth: cellWidth,
+                    height: itemHeight,
+                    metrics: metrics
+                ) {
+                    onSelect(item)
+                }
+            }
+        }
+        .padding(innerInset)
+        .frame(height: barHeight)
+        .blocksTouchPassThrough(in: Capsule())
+        .modifier(FloatingGlassSurface(shape: Capsule(), interactive: false))
+    }
+}
+
+private struct MacLandscapeShortcutButton: View {
+    let item: LandscapeShortcut
+    let isSelected: Bool
+    let cellWidth: CGFloat
+    let height: CGFloat
+    let metrics: TabBarItemLabel.Metrics
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var activeFill: Color {
+        colorScheme == .dark ? Theme.accent.opacity(0.22) : Theme.accent.opacity(0.14)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            TabBarItemLabel(title: nil, icon: item.icon, isSelected: isSelected, metrics: metrics)
+                .frame(width: cellWidth, height: height)
+                .background {
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? activeFill : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(item.title)
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+#else
 /// Glass capsule backdrop + native touch/mouse target for one wide-screen shortcut group.
 /// Its Metal icons & refractive magnifier lens render in `LandscapeShortcutMetalOverlay`
 /// above the glass so OS 26 never blurs them.
@@ -674,6 +774,7 @@ private struct LandscapeShortcutMetalOverlay: View {
             .allowsHitTesting(false)
     }
 }
+#endif
 
 /// Floating top chrome for Mac and iPad wide windows:
 /// - Leading: back button on pushed pages, or the platform/account switcher pill on root pages.

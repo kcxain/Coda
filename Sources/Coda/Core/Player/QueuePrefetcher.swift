@@ -109,7 +109,7 @@ final class QueuePrefetcher {
             if pendingChanged || released, let next, worker == nil, !windowStopped, !held { startWorker(next) }
             return
         }
-        cancel()
+        stopWorker()
         request = next
         completedTrackIDs = []
         windowBytes = 0
@@ -122,6 +122,16 @@ final class QueuePrefetcher {
     }
 
     func cancel() {
+        stopWorker()
+        for (_, resolution) in resolutions {
+            if case .running(let task) = resolution {
+                task.cancel()
+            }
+        }
+        resolutions.removeAll()
+    }
+
+    private func stopWorker() {
         generation += 1
         request = nil
         worker?.cancel()
@@ -211,7 +221,8 @@ final class QueuePrefetcher {
                 guard isCurrent(ticket) else { return }
                 // A song the cache could never hold is skipped; one the window
                 // has no room for ends the window.
-                guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
+                guard source.byteCount <= StreamingAudioCacheWriter.maximumCachedFileBytes,
+                      CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
                 guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
                 let stored: Int64?
                 do {
@@ -238,17 +249,21 @@ final class QueuePrefetcher {
 
     /// Downloads one song into the cache. Returns its byte count, or nil when
     /// the cache would not keep it: too large for the limit, cleared meanwhile,
-    /// or of a type it cannot name.
+    /// or of a type it cannot name. All filesystem copy/move/remove work runs
+    /// off `@MainActor`.
     private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int, ticket: Int) async throws -> Int64? {
-        let fileManager = FileManager.default
         let temporary: URL
         let contentType: String?
         var decryptedExtension: String?
         if source.url.isFileURL {
             // A decrypted copy is already on disk; the cache keeps its own,
             // since the decrypted copies are pruned on their own schedule.
-            temporary = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try fileManager.copyItem(at: source.url, to: temporary)
+            let sourceURL = source.url
+            temporary = try await Task.detached(priority: .utility) {
+                let dst = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.copyItem(at: sourceURL, to: dst)
+                return dst
+            }.value
             contentType = nil
         } else {
             let lock = try ContentDecryption.fileLock(for: source.url)
@@ -265,12 +280,12 @@ final class QueuePrefetcher {
             let (downloaded, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
             let http = response as? HTTPURLResponse
             guard let http, (200..<300).contains(http.statusCode) else {
-                try? fileManager.removeItem(at: downloaded)
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: downloaded) }
                 throw URLError(.badServerResponse)
             }
             if let lock {
-                defer { try? fileManager.removeItem(at: downloaded) }
-                let plain = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: downloaded) } }
+                let plain = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 let decrypt = Task.detached(priority: .utility) { try lock.decryptFile(downloaded, to: plain) }
                 let container = try await withTaskCancellationHandler { try await decrypt.value } onCancel: { decrypt.cancel() }
                 temporary = plain
@@ -282,11 +297,19 @@ final class QueuePrefetcher {
             }
         }
         var kept = false
-        defer { if !kept { try? fileManager.removeItem(at: temporary) } }
+        defer {
+            if !kept {
+                let cleanupURL = temporary
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: cleanupURL) }
+            }
+        }
         guard isCurrent(ticket) else { return nil }
-        let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let byteCount = await Task.detached(priority: .utility) {
+            Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }.value
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
-        guard CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
+        guard byteCount <= StreamingAudioCacheWriter.maximumCachedFileBytes,
+              CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
         guard let fileExtension = decryptedExtension.flatMap({ Self.sanitized($0) })
             ?? source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
@@ -294,8 +317,12 @@ final class QueuePrefetcher {
                                                  source: source.cacheSource, servedBitrate: source.servedBitrate,
                                                  origin: source.origin, fileExtension: fileExtension, maximumSizeMB: limitMB)
         do {
-            try fileManager.removeItem(at: session.partialFileURL)
-            try fileManager.moveItem(at: temporary, to: session.partialFileURL)
+            let partialURL = session.partialFileURL
+            try await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                try fm.removeItem(at: partialURL)
+                try fm.moveItem(at: temporary, to: partialURL)
+            }.value
             kept = true
         } catch {
             try? await cache.discard(session)

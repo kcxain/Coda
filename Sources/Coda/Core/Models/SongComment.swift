@@ -30,6 +30,17 @@ struct SongComment: Decodable, Identifiable, Equatable {
         case commentId, user, content, time, likedCount, liked, beReplied
     }
 
+    init(commentId: Int, user: Author, content: String, time: Double,
+         likedCount: Int = 0, liked: Bool = false, beReplied: [Reply] = []) {
+        self.commentId = commentId
+        self.user = user
+        self.content = content
+        self.time = time
+        self.likedCount = likedCount
+        self.liked = liked
+        self.beReplied = beReplied
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         commentId = try c.decode(Int.self, forKey: .commentId)
@@ -51,6 +62,15 @@ struct SongCommentsPage: Decodable {
     let hasMore: Bool?
 
     private enum CodingKeys: String, CodingKey { case comments, hotComments, total, more, hasMore }
+
+    init(comments: [SongComment], hotComments: [SongComment], total: Int? = nil,
+         more: Bool? = nil, hasMore: Bool? = nil) {
+        self.comments = comments
+        self.hotComments = hotComments
+        self.total = total
+        self.more = more
+        self.hasMore = hasMore
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

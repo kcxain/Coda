@@ -6,7 +6,6 @@ struct AggregateHomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
-    @ObservedObject private var accounts = MusicAccountManager.shared
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")

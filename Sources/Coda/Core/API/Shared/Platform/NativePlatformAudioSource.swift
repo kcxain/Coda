@@ -58,11 +58,34 @@ struct NativePlatformAudioSource: AudioSource, Sendable {
     }
 }
 
+/// Shared delegate that blocks HTTP redirects (used for short-link resolution and OAuth flows).
+final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Shared ephemeral URLSession factory for native platform clients:
 /// zero URLCache memory overhead, strict cookie isolation, respects macOS system
 /// proxy/DNS routing (avoiding Tailscale/VPN direct-DNS timeouts while letting
 /// rule-based proxies route QQ/Bilibili direct and YouTube via proxy).
 enum NativePlatformHTTP {
+    static let noRedirectDelegate = NoRedirectSessionDelegate()
+
+    static let rfc3986Unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    static func percentEncode(_ string: String) -> String {
+        string.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? string
+    }
+
     static let downloadSession: URLSession = makeEphemeralSession(
         requestTimeout: 30,
         resourceTimeout: 600

@@ -29,9 +29,39 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
-    var sampleSink: ((AVAudioPCMBuffer) -> Void)?
-    /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
+    var sampleSink: ((AVAudioPCMBuffer) -> Void)? {
+        didSet { syncSpectrumTap(enabled: AudioSpectrum.isSamplingEnabled, forceUpdate: true) }
+    }
+    private var spectrumTapInstalled = false
+    private nonisolated let spectrumObserverID = UUID()
+    /// The three-band EQ AutoMix moves during a hand-over; bypassed when flat.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
+
+    override init() {
+        super.init()
+        _ = AudioSpectrum.addSharedSamplingObserver(id: spectrumObserverID) { [weak self] enabled in
+            self?.syncSpectrumTap(enabled: enabled)
+        }
+    }
+
+    deinit {
+        AudioSpectrum.removeSharedSamplingObserver(spectrumObserverID)
+    }
+
+    private func syncSpectrumTap(enabled: Bool, forceUpdate: Bool = false) {
+        guard let player else {
+            spectrumTapInstalled = false
+            return
+        }
+        if enabled, let sampleSink {
+            guard forceUpdate || !spectrumTapInstalled else { return }
+            spectrumTapInstalled = true
+            player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
+        } else if spectrumTapInstalled {
+            spectrumTapInstalled = false
+            player.frameFiltering.remove(entry: "coda.spectrum")
+        }
+    }
 
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
@@ -60,10 +90,21 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         set {
             if newValue == 0 { pause() }
             else {
+                let changed = abs(playbackRate - newValue) >= 0.0005
                 playbackRate = newValue
-                player?.rate = newValue
-                play()
+                if changed { player?.rate = newValue }
+                if state != .playing { play() }
             }
+        }
+    }
+
+    /// Updates playback rate in-place during an AutoMix envelope without
+    /// repeatedly invoking `play()` / `resume()` on every 20 ms tick.
+    func updatePlaybackRate(_ newValue: Float) {
+        guard newValue > 0 else { pause(); return }
+        if abs(playbackRate - newValue) >= 0.0005 {
+            playbackRate = newValue
+            player?.rate = newValue
         }
     }
     var volume: Float {
@@ -78,7 +119,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     ///   no audio has started this long after loading began.
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
-              startTimeout: TimeInterval? = nil) async -> Bool {
+              startTimeout: TimeInterval? = nil, qualityHint: String? = nil) async -> Bool {
         clear()
         let id = UUID()
         itemID = id
@@ -99,7 +140,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         initialSeek = startAt > 0 ? startAt : nil
         isSeeking = startAt > 0
         transition(to: .loading)
-        let format = await AudioPlaybackFormat.load(from: source)
+        let format = await AudioPlaybackFormat.load(from: source, qualityHint: qualityHint)
         // The start deadline may have passed while the format was read.
         guard itemID == id, error == nil, !Task.isCancelled else { return false }
         let player = AudioPlayer(
@@ -108,13 +149,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
+        spectrumTapInstalled = false
         channelCount = format?.channelCount ?? 2
         player.volume = 0
         player.delegate = self
         autoMixEqualizer.attach(to: player)
-        if let sampleSink {
-            player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
-        }
+        syncSpectrumTap(enabled: AudioSpectrum.isSamplingEnabled)
         return await withCheckedContinuation { continuation in
             loadContinuation = continuation
             player.play(url: source)
@@ -123,9 +163,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func play() {
         wantsPlayback = true
-        #if os(iOS)
-        zzTrace("deck.play playerState=\(String(describing: player?.state)) progress=\(String(describing: player?.progress))")
-        #endif
         if player?.state == .stopped { seek(to: 0) }
         player?.resume()
         // resume() can fail while the system audio session is unavailable.
@@ -179,6 +216,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         source = nil
         finishedPosition = nil
         currentEntryID = nil
+        spectrumTapInstalled = false
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -234,9 +272,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func audioPlayerDidFinishPlaying(player: AudioPlayer, entryId: AudioEntryId,
                                      stopReason: AudioPlayerStopReason, progress: Double, duration: Double) {
-        #if os(iOS)
-        zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
-        #endif
         guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
         finishedPosition = progress
         isSeeking = false
@@ -268,12 +303,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
     func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {}
     func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId]) {}
-    func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String]) {}
 }
 
 
 /// The deck's three-band hand-over EQ (MeloX `AudioEqualizerProcessor`,
-/// without the user equalizer Coda does not offer).
+/// without the user equalizer Coda does not offer). Bypassed whenever all
+/// gains are flat (~0 dB) so idle playback runs zero EQ DSP.
 @MainActor
 final class AutoMixEqualizerProcessor {
     private var equalizer: AVAudioUnitEQ?
@@ -285,14 +320,27 @@ final class AutoMixEqualizerProcessor {
             band.frequency = Float(frequency)
             band.bandwidth = 1.4
             band.gain = 0
-            band.bypass = false
+            band.bypass = true
         }
+        equalizer.bypass = true
         self.equalizer = equalizer
         player.attach(nodes: [equalizer])
     }
 
     func setGains(low: Float, mid: Float, high: Float) {
         guard let equalizer else { return }
-        for (band, gain) in zip(equalizer.bands, [low, mid, high]) { band.gain = gain }
+        let isFlat = abs(low) < 0.01 && abs(mid) < 0.01 && abs(high) < 0.01
+        equalizer.bypass = isFlat
+        if isFlat {
+            for band in equalizer.bands {
+                band.gain = 0
+                band.bypass = true
+            }
+            return
+        }
+        for (band, gain) in zip(equalizer.bands, [low, mid, high]) {
+            band.gain = gain
+            band.bypass = abs(gain) < 0.01
+        }
     }
 }

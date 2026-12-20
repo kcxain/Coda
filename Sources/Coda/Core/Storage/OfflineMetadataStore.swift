@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 
 /// A song's lyrics as they were last found, kept with a download or a cached
 /// copy so the song shows them without a network.
@@ -53,6 +54,10 @@ actor OfflineMetadataStore {
     static let shared = OfflineMetadataStore(directory: OfflineStore.shared.directory.appendingPathComponent("metadata"))
     nonisolated let directory: URL
     private var lastCleanup = Date.distantPast
+    /// Per-scope set of `art-*` filenames currently present on disk, populated
+    /// lazily on first lookup so misses skip SHA256 hashing and filesystem probes
+    /// in O(1) when there are 0 offline downloads.
+    private nonisolated let artworkIndex = OSAllocatedUnfairLock<[String: Set<String>]>(initialState: [:])
 
     init(directory: URL) { self.directory = directory }
 
@@ -78,6 +83,7 @@ actor OfflineMetadataStore {
             }
             try FileManager.default.removeItem(at: source)
         }
+        artworkIndex.withLock { $0.removeAll() }
     }
 
     func save(track: Track, scope: String) throws {
@@ -91,26 +97,75 @@ actor OfflineMetadataStore {
 
     func saveArtwork(_ data: Data, url: URL, scope: String) throws {
         guard data.count <= 12 * 1024 * 1024,
-              let image = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
+              Self.hasValidImageHeader(data) else {
             throw OfflineAudioError.invalidResource
         }
-        try write(data, to: artworkURL(url, scope: scope))
+        let target = artworkURL(url, scope: scope)
+        try write(data, to: target)
+        artworkIndex.withLock { index in
+            if index[scope] != nil {
+                index[scope]?.insert(target.lastPathComponent)
+            }
+        }
+    }
+
+    /// Validates image headers without performing a full bitmap decode on disk save.
+    private nonisolated static func hasValidImageHeader(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false,
+        ] as CFDictionary),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            return false
+        }
+        return true
     }
 
     func artwork(url: URL, scope: String) -> Data? {
         cachedArtworkData(url: url, scope: scope)
     }
 
+    private nonisolated func knownArtworkNames(for scope: String) -> Set<String> {
+        if let existing = artworkIndex.withLock({ $0[scope] }) {
+            return existing
+        }
+        let dir = folder(scope)
+        let names: Set<String>
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            names = Set(entries.filter { $0.hasPrefix("art-") })
+        } else {
+            names = []
+        }
+        return artworkIndex.withLock { index in
+            if let existing = index[scope] { return existing }
+            index[scope] = names
+            return names
+        }
+    }
+
     /// Reads offline artwork off-actor so concurrent ImageCache misses during
     /// fast scrolling never serialize behind OfflineMetadataStore maintenance.
     nonisolated func cachedArtworkData(url: URL, scope: String) -> Data? {
+        let known = knownArtworkNames(for: scope)
+        // O(1) fast path when this scope holds 0 offline artwork files:
+        // skips both SHA256 computations and both disk probes.
+        guard !known.isEmpty else { return nil }
         let file = artworkURL(url, scope: scope)
-        if let data = try? Data(contentsOf: file) { return data }
+        let fileName = file.lastPathComponent
+        if known.contains(fileName), let data = try? Data(contentsOf: file) { return data }
         // Move artwork saved under a track's tiered QQ URL to the shared key,
         // so ImageCache finds it whichever tier a surface asks for.
         let legacy = artworkURL(url, scope: scope, sizeIndependent: false)
-        guard legacy != file, let data = try? Data(contentsOf: legacy) else { return nil }
+        let legacyName = legacy.lastPathComponent
+        guard legacy != file, known.contains(legacyName), let data = try? Data(contentsOf: legacy) else { return nil }
         try? FileManager.default.moveItem(at: legacy, to: file)
+        artworkIndex.withLock { index in
+            index[scope]?.remove(legacyName)
+            index[scope]?.insert(fileName)
+        }
         return data
     }
 
@@ -252,6 +307,7 @@ actor OfflineMetadataStore {
                 }
                 if try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty { try FileManager.default.removeItem(at: folder) }
             }
+            artworkIndex.withLock { $0.removeAll() }
         } catch {
             lastCleanup = previousCleanup
             throw error

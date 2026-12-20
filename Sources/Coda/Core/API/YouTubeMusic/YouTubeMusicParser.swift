@@ -12,7 +12,6 @@ enum YouTubeMusicKeys {
     static let kind = "_kind"
     static let creatorName = "_creatorName"
     static let fixed = "_fixed"
-    static let shareURL = "shareUrl"
     static let setVideoID = "setVideoId"
     static let params = "params"
 }
@@ -58,6 +57,50 @@ enum YouTubeMusicParser {
         var conflict: Bool
         var disabled: Bool
         var avatarURL: String?
+    }
+
+    // MARK: - Precompiled Regexes
+
+    private static let imageURLRegex = try! NSRegularExpression(
+        pattern: #"^https://(?:[\w-]+\.)*(?:ytimg\.com|ggpht\.com|googleusercontent\.com)/[^\s\\]+$"#,
+        options: .caseInsensitive
+    )
+    private static let accountTokenRegex = try! NSRegularExpression(pattern: #"^[a-zA-Z0-9_-]{3,128}$"#)
+    private static let upsellURLRegex = try! NSRegularExpression(pattern: #"(?:^|/)(?:music_)?premium(?:[/?#]|$)"#, options: .caseInsensitive)
+    private static let upsellTextRegex = try! NSRegularExpression(
+        pattern: #"(?:get|try|upgrade\s+to)\s+(?:youtube\s+)?(?:music\s+)?premium|(?:获取|獲取|取得|订阅|訂閱).*premium|升级|升級|试用|試用"#,
+        options: .caseInsensitive
+    )
+    private static let paidURLRegex = try! NSRegularExpression(pattern: #"(?:^|/)paid_memberships(?:[/?#]|$)"#, options: .caseInsensitive)
+    private static let paidTextRegex = try! NSRegularExpression(
+        pattern: #"paid memberships|purchases and memberships|manage membership|付费会员|付費會員|会员资格|會員資格|购买内容和会员|購買內容和會員"#,
+        options: .caseInsensitive
+    )
+    private static let bidiControlRegex = try! NSRegularExpression(pattern: #"[\u200e\u200f\u2066-\u2069]"#)
+    private static let handleRegex = try! NSRegularExpression(pattern: #"^@[^\s@/\\?#\x00-\x1f\x7f]{1,128}$"#)
+    private static let channelIDRegex = try! NSRegularExpression(pattern: #"^UC[\w-]{22}$"#)
+    private static let durationRegex = try! NSRegularExpression(pattern: #"^\d{1,3}:[0-5]\d(?::[0-5]\d)?$"#)
+    private static let plainArtistIgnoreRegex = try! NSRegularExpression(
+        pattern: #"^(?:song|video|music video|歌曲|视频|影片|音樂影片|音乐视频|.+ (?:plays|views)|\d[\d.,]*[万萬億亿]?(?:次播放|次观看|次觀看))$"#,
+        options: .caseInsensitive
+    )
+    private static let plainArtistSepRegex = try! NSRegularExpression(pattern: #"^[\s•·&,+/、]+$"#)
+    private static let newlineRegex = try! NSRegularExpression(pattern: #"[\r\n]+"#)
+    private static let commentCountRegex = try! NSRegularExpression(pattern: #"^(\d+(?:\.\d+)?)\s*([KMB万萬亿億]?)$"#, options: .caseInsensitive)
+    private static let relativeDateRegex = try! NSRegularExpression(
+        pattern: #"(\d+)\s*(second|minute|hour|day|week|month|year|秒|分钟|分鐘|小时|小時|天|周|週|个月|個月|年)"#,
+        options: .caseInsensitive
+    )
+
+    private static func hasMatch(_ regex: NSRegularExpression, in text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
     }
 
     // MARK: - Basic Tree Helpers
@@ -113,11 +156,7 @@ enum YouTubeMusicParser {
     static func imageURL(_ value: Any?) -> String? {
         let url = str(value)
         guard !url.isEmpty else { return nil }
-        guard let regex = try? NSRegularExpression(
-            pattern: #"^https://(?:[\w-]+\.)*(?:ytimg\.com|ggpht\.com|googleusercontent\.com)/[^\s\\]+$"#,
-            options: .caseInsensitive
-        ) else { return nil }
-        return regex.firstMatch(in: url, range: NSRange(url.startIndex..., in: url)) != nil ? url : nil
+        return hasMatch(imageURLRegex, in: url) ? url : nil
     }
 
     static func cover(_ value: Any?) -> String? {
@@ -179,9 +218,8 @@ enum YouTubeMusicParser {
         guard !raw.isEmpty else { return "" }
         let parts = raw.components(separatedBy: "||")
         guard parts.count <= 2 else { return "" }
-        let tokenRegex = try? NSRegularExpression(pattern: #"^[a-zA-Z0-9_-]{3,128}$"#)
         for part in parts where !part.isEmpty {
-            guard tokenRegex?.firstMatch(in: part, range: NSRange(part.startIndex..., in: part)) != nil else { return "" }
+            guard hasMatch(accountTokenRegex, in: part) else { return "" }
         }
         let id = !parts[0].isEmpty ? parts[0] : (parts.count > 1 ? parts[1] : "")
         let lower = id.lowercased()
@@ -272,11 +310,6 @@ enum YouTubeMusicParser {
         case .conflict: return nil
         case .unknown: break
         }
-        func matches(_ pattern: String, in text: String) -> Bool {
-            guard !text.isEmpty else { return false }
-            return (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive))?
-                .firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-        }
         var paid = false
         for item in findAll(data, keys: ["compactLinkRenderer", "compactLink", "menuServiceItemRenderer"]) {
             let endpoint = (item["navigationEndpoint"] ?? item["serviceEndpoint"]) as? [String: Any]
@@ -289,14 +322,14 @@ enum YouTubeMusicParser {
             let icon = str((item["icon"] as? [String: Any])?["iconType"])
             let spUpsell = str(browse?["browseId"]) == "SPunlimited" && (endpoint?["offerParams"] != nil || browse?["offerParams"] != nil)
 
-            if matches(#"(?:^|/)(?:music_)?premium(?:[/?#]|$)"#, in: url)
+            if hasMatch(upsellURLRegex, in: url)
                 || spUpsell
-                || matches(#"(?:get|try|upgrade\s+to)\s+(?:youtube\s+)?(?:music\s+)?premium|(?:获取|獲取|取得|订阅|訂閱).*premium|升级|升級|试用|試用"#, in: text) {
+                || hasMatch(upsellTextRegex, in: text) {
                 return false
             }
-            if matches(#"(?:^|/)paid_memberships(?:[/?#]|$)"#, in: url)
+            if hasMatch(paidURLRegex, in: url)
                 || paidIcons.contains(icon)
-                || matches(#"paid memberships|purchases and memberships|manage membership|付费会员|付費會員|会员资格|會員資格|购买内容和会员|購買內容和會員"#, in: text) {
+                || hasMatch(paidTextRegex, in: text) {
                 paid = true
             }
         }
@@ -361,11 +394,9 @@ enum YouTubeMusicParser {
     }
 
     private static func cleanHandle(_ value: Any?) -> String {
-        let stripped = label(value)
-            .replacingOccurrences(of: #"[\u200e\u200f\u2066-\u2069]"#, with: "", options: .regularExpression)
+        let stripped = replace(bidiControlRegex, in: label(value), with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"^@[^\s@/\\?#\x00-\x1f\x7f]{1,128}$"#),
-              regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)) != nil else { return "" }
+        guard hasMatch(handleRegex, in: stripped) else { return "" }
         return stripped
     }
 
@@ -377,14 +408,13 @@ enum YouTubeMusicParser {
                 if let nav = run["navigationEndpoint"] as? [String: Any] { endpoints.append(nav) }
             }
         }
-        let chanRegex = try? NSRegularExpression(pattern: #"^UC[\w-]{22}$"#)
         var channels: [String] = []
         var seen = Set<String>()
         let candidates = [row["channelId"]] + endpoints.map { ($0["browseEndpoint"] as? [String: Any])?["browseId"] }
         for candidate in candidates {
             let id = str(candidate)
             guard !id.isEmpty,
-                  chanRegex?.firstMatch(in: id, range: NSRange(id.startIndex..., in: id)) != nil,
+                  hasMatch(channelIDRegex, in: id),
                   seen.insert(id).inserted else { continue }
             channels.append(id)
         }
@@ -446,12 +476,10 @@ enum YouTubeMusicParser {
     // MARK: - Item Parsing (Songs, Albums, Artists, Playlists)
 
     private static func parseDurationMS(_ value: String) -> Int? {
-        let cleaned = value
-            .replacingOccurrences(of: #"[\u200e\u200f\u2066-\u2069]"#, with: "", options: .regularExpression)
+        let cleaned = replace(bidiControlRegex, in: value, with: "")
             .replacingOccurrences(of: "：", with: ":")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"^\d{1,3}:[0-5]\d(?::[0-5]\d)?$"#),
-              regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) != nil else {
+        guard hasMatch(durationRegex, in: cleaned) else {
             return nil
         }
         let parts = cleaned.split(separator: ":").compactMap { Int($0) }
@@ -482,11 +510,6 @@ enum YouTubeMusicParser {
 
     private static func plainArtist(_ field: [String: Any]?) -> String {
         guard let field else { return "" }
-        let ignoreRegex = try? NSRegularExpression(
-            pattern: #"^(?:song|video|music video|歌曲|视频|影片|音樂影片|音乐视频|.+ (?:plays|views)|\d[\d.,]*[万萬億亿]?(?:次播放|次观看|次觀看))$"#,
-            options: .caseInsensitive
-        )
-        let sepRegex = try? NSRegularExpression(pattern: #"^[\s•·&,+/、]+$"#)
         let runs = rows(field["runs"])
         for run in (runs.isEmpty ? [field] : runs) {
             if run["navigationEndpoint"] != nil { return "" }
@@ -494,8 +517,8 @@ enum YouTubeMusicParser {
             for part in raw.components(separatedBy: " • ") {
                 let text = part.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty || parseDurationMS(text) != nil { continue }
-                if sepRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil { continue }
-                if ignoreRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil { continue }
+                if hasMatch(plainArtistSepRegex, in: text) { continue }
+                if hasMatch(plainArtistIgnoreRegex, in: text) { continue }
                 return text
             }
         }
@@ -523,8 +546,7 @@ enum YouTubeMusicParser {
                          fallbackArtist: String = "", albumID: String? = nil, albumName: String = "",
                          coverURL: String?, durationMS: Int?, setVideoID: String? = nil) -> ProviderSong {
         var data: PluginData = [
-            YouTubeMusicKeys.handle: .string(vid),
-            YouTubeMusicKeys.shareURL: .string("https://music.youtube.com/watch?v=\(vid)")
+            YouTubeMusicKeys.handle: .string(vid)
         ]
         if let setVideoID, !setVideoID.isEmpty {
             data[YouTubeMusicKeys.setVideoID] = .string(setVideoID)
@@ -860,9 +882,11 @@ enum YouTubeMusicParser {
             else { ms = nil }
             guard let ms, ms >= 0, ms >= previousMS else { validTimed = false; break }
             previousMS = ms
-            let line = ((row["lyricLine"] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: #"[\r\n]+"#, with: " ", options: .regularExpression)
+            let line = replace(
+                newlineRegex,
+                in: ((row["lyricLine"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                with: " "
+            )
             cues.append((ms, line))
         }
         if validTimed && !cues.isEmpty {
@@ -884,8 +908,7 @@ enum YouTubeMusicParser {
 
     static func parseCommentCount(_ text: String) -> Int? {
         let cleaned = text.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"^(\d+(?:\.\d+)?)\s*([KMB万萬亿億]?)$"#, options: .caseInsensitive),
-              let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+        guard let match = commentCountRegex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
               let numRange = Range(match.range(at: 1), in: cleaned),
               let base = Double(cleaned[numRange]) else { return nil }
         let suffix = Range(match.range(at: 2), in: cleaned).map { String(cleaned[$0]).uppercased() } ?? ""
@@ -902,11 +925,7 @@ enum YouTubeMusicParser {
     }
 
     private static func parseRelativeDate(_ text: String) -> Date {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(\d+)\s*(second|minute|hour|day|week|month|year|秒|分钟|分鐘|小时|小時|天|周|週|个月|個月|年)"#,
-            options: .caseInsensitive
-        ),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let match = relativeDateRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let countRange = Range(match.range(at: 1), in: text),
               let unitRange = Range(match.range(at: 2), in: text),
               let value = Double(text[countRange]) else {

@@ -89,9 +89,17 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
         self.mixerNodeProvider = mixerNodeProvider
     }
 
+    deinit {
+        removeTap()
+    }
+
     public func add(entry: FilterEntry) {
         lock.lock(); defer { lock.unlock() }
-        entries.append(entry)
+        if let existingIndex = entries.firstIndex(where: { $0.name == entry.name }) {
+            entries[existingIndex] = entry
+        } else {
+            entries.append(entry)
+        }
         installTapIfNeeded()
     }
 
@@ -100,18 +108,18 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
         guard let entryIndex = entries.firstIndex(where: { $0.name == named }) else {
             return
         }
-        if entryIndex.advanced(by: 1) > entries.count {
+        entries.removeAll { $0.name == entry.name }
+        let targetIndex = entries.firstIndex(where: { $0.name == named }) ?? entryIndex
+        if targetIndex.advanced(by: 1) > entries.count {
             entries.append(entry)
         } else {
-            entries.insert(entry, at: entryIndex + 1)
+            entries.insert(entry, at: targetIndex + 1)
         }
         installTapIfNeeded()
     }
 
     public func add(entry named: String, filter: @escaping FilterCallback) {
-        lock.lock(); defer { lock.unlock() }
-        entries.append(FilterEntry(name: named, filter: filter))
-        installTapIfNeeded()
+        add(entry: FilterEntry(name: named, filter: filter))
     }
 
     func add(entry named: String, after filterName: String, filter: @escaping FilterCallback) {
@@ -158,7 +166,7 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
     }
 
     private func installTapIfNeeded() {
-        guard !hasInstalledTap else { return }
+        guard !hasInstalledTap, !entries.isEmpty else { return }
         hasInstalledTap = true
         let format = mixerNode.outputFormat(forBus: 0)
         mixerNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, when in
@@ -172,6 +180,7 @@ final class FrameFilterProcessor: NSObject, FrameFiltering {
     }
 
     private func removeTap() {
+        guard hasInstalledTap else { return }
         hasInstalledTap = false
         mixerNode.removeTap(onBus: 0)
     }

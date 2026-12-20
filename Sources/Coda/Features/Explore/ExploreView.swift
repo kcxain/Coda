@@ -2,7 +2,6 @@ import SwiftUI
 
 /// Every aggregated platform's charts, one two-row cover shelf per platform.
 struct ToplistsView: View {
-    @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var model = HomeViewModel.aggregateToplists

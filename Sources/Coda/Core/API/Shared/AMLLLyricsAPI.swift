@@ -18,9 +18,11 @@ enum AMLLLyricsAPI {
         "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/",
     ]
 
+    private static let bracketStripRegex = try! NSRegularExpression(pattern: #"[\(（\[【][^\)）\]】]*[\)）\]】]"#)
+
     static func candidates(for track: Track) async throws -> [LyricsCandidate] {
         try Task.checkCancellation()
-        let index = await AMLLLyricsIndex.shared.entries()
+        let lookup = await AMLLLyricsIndex.shared.lookup()
         try Task.checkCancellation()
 
         let neteaseID = track.provider == .netease && track.id > 0 ? String(track.id) : nil
@@ -31,17 +33,23 @@ enum AMLLLyricsAPI {
             return raw.isEmpty ? nil : raw
         }()
 
-        guard let index else {
-            // Without the index only a NetEase id can be asked for directly.
-            guard let neteaseID, let ttml = try await file(folder: .ncm, id: neteaseID, bases: [fileBases[0]]),
-                  let candidate = candidate(ttml: ttml, id: neteaseID, track: track, matchedByID: true) else { return [] }
-            return [candidate]
+        guard let lookup else {
+            // Without the index, try direct platform folder lookup by NetEase ID or QQ MID.
+            if let neteaseID,
+               let ttml = try await file(folder: .ncm, id: neteaseID),
+               let candidate = candidate(ttml: ttml, id: neteaseID, track: track, matchedByID: true) {
+                return [candidate]
+            }
+            if let qqMid,
+               let ttml = try await file(folder: .qq, id: qqMid),
+               let candidate = candidate(ttml: ttml, id: qqMid, track: track, matchedByID: true) {
+                return [candidate]
+            }
+            return []
         }
 
-        // The track's own id in this database names its recording.
-        if let own = index.first(where: { entry in
-            (neteaseID.map(entry.ncmMusicIDs.contains) ?? false) || (qqMid.map(entry.qqMusicIDs.contains) ?? false)
-        }) {
+        // The track's own id in this database names its recording (O(1) lookup).
+        if let own = lookup.entry(ncmID: neteaseID, qqMid: qqMid) {
             let path = neteaseID.flatMap { own.ncmMusicIDs.contains($0) ? Folder.ncm.rawValue + "/\($0).ttml" : nil }
                 ?? qqMid.map { Folder.qq.rawValue + "/\($0).ttml" } ?? own.path
             if let ttml = try await file(path: path),
@@ -50,17 +58,32 @@ enum AMLLLyricsAPI {
             }
         }
 
-        // Otherwise the same song submitted under another platform's id.
-        let matches = await AlternativeLyricsAPI.rankedHits(index, track: track) { entry in
+        // Otherwise narrow via O(1) normalized title buckets before scoring metadata.
+        let pool = lookup.titleCandidates(for: track)
+        guard !pool.isEmpty else { return [] }
+        let matches = await AlternativeLyricsAPI.rankedHits(pool, track: track) { entry in
             (entry.musicNames.first ?? "", entry.artists, entry.album, nil)
         }
-        var results: [LyricsCandidate] = []
-        for entry in matches.prefix(2) {
-            try Task.checkCancellation()
-            guard let ttml = try? await file(path: entry.path),
-                  let candidate = candidate(ttml: ttml, id: entry.key, track: track, matchedByID: false) else { continue }
-            results.append(candidate)
+        let topMatches = Array(matches.prefix(2))
+        guard !topMatches.isEmpty else { return [] }
+        let results = await withTaskGroup(of: (Int, LyricsCandidate?).self) { group in
+            for (idx, entry) in topMatches.enumerated() {
+                group.addTask {
+                    guard !Task.isCancelled,
+                          let ttml = try? await file(path: entry.path),
+                          let cand = candidate(ttml: ttml, id: entry.key, track: track, matchedByID: false) else {
+                        return (idx, nil)
+                    }
+                    return (idx, cand)
+                }
+            }
+            var indexed: [(Int, LyricsCandidate)] = []
+            for await (idx, cand) in group {
+                if let cand { indexed.append((idx, cand)) }
+            }
+            return indexed.sorted { $0.0 < $1.0 }.map(\.1)
         }
+        try Task.checkCancellation()
         return results
     }
 
@@ -88,8 +111,8 @@ enum AMLLLyricsAPI {
     /// only signal. With names, the title or an artist has to agree.
     static func idMatchAgrees(title: String?, artists: [String], track: Track) -> Bool {
         func key(_ text: String) -> String {
-            RecordingMatcher.normalized(text.replacingOccurrences(
-                of: #"[\(（\[【][^\)）\]】]*[\)）\]】]"#, with: "", options: .regularExpression))
+            let range = NSRange(text.startIndex..., in: text)
+            return RecordingMatcher.normalized(bracketStripRegex.stringByReplacingMatches(in: text, range: range, withTemplate: ""))
         }
         func rough(_ lhs: String, _ rhs: String) -> Bool {
             !lhs.isEmpty && !rhs.isEmpty && (lhs == rhs || lhs.contains(rhs) || rhs.contains(lhs))
@@ -146,28 +169,43 @@ enum AMLLLyricsAPI {
         try await file(path: "\(folder.rawValue)/\(id).ttml", bases: bases)
     }
 
-    /// The first mirror holding the file wins; a missing file on one mirror
-    /// may still be on another that synced later.
+    private static func fetchMirror(base: String, encodedPath: String) async -> String? {
+        guard let url = URL(string: base + encodedPath) else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+        request.httpShouldHandleCookies = false
+        request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled,
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8), text.contains("<tt") else { return nil }
+        return text
+    }
+
+    /// Races mirrors in parallel; the first mirror returning a valid TTML document wins.
     static func file(path: String, bases: [String] = fileBases) async throws -> String? {
-        for base in bases {
+        try Task.checkCancellation()
+        guard !bases.isEmpty,
+              let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+        if bases.count == 1 {
+            let text = await fetchMirror(base: bases[0], encodedPath: encoded)
             try Task.checkCancellation()
-            guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                  let url = URL(string: base + encoded) else { continue }
-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
-            request.httpShouldHandleCookies = false
-            request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
-            request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
-            do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                try Task.checkCancellation()
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      let text = String(data: data, encoding: .utf8), text.contains("<tt") else { continue }
-                return text
-            } catch {
-                try Task.checkCancellation()
-            }
+            return text
         }
-        return nil
+        let winner = await withTaskGroup(of: String?.self, returning: String?.self) { group in
+            for base in bases {
+                group.addTask { await fetchMirror(base: base, encodedPath: encoded) }
+            }
+            while let result = await group.next() {
+                if let text = result {
+                    group.cancelAll()
+                    return text
+                }
+            }
+            return nil
+        }
+        try Task.checkCancellation()
+        return winner
     }
 }
 
@@ -231,6 +269,55 @@ struct AMLLLyricsIndexEntry: Hashable, Sendable {
     }
 }
 
+/// Pre-indexed O(1) lookup tables built once per AMLL index load.
+struct AMLLLyricsLookup: Sendable {
+    let entries: [AMLLLyricsIndexEntry]
+    let byNcmID: [String: Int]
+    let byQQMid: [String: Int]
+    let byTitleToken: [String: [Int]]
+
+    init(entries: [AMLLLyricsIndexEntry]) {
+        self.entries = entries
+        var ncm: [String: Int] = [:]
+        var qq: [String: Int] = [:]
+        var titles: [String: [Int]] = [:]
+        ncm.reserveCapacity(entries.count)
+        qq.reserveCapacity(entries.count / 2)
+        titles.reserveCapacity(entries.count)
+        for (idx, entry) in entries.enumerated() {
+            for id in entry.ncmMusicIDs where ncm[id] == nil { ncm[id] = idx }
+            for id in entry.qqMusicIDs where qq[id] == nil { qq[id] = idx }
+            if let primary = entry.musicNames.first, !primary.isEmpty {
+                for key in RecordingTitle(primary).names() {
+                    titles[key, default: []].append(idx)
+                }
+            }
+        }
+        self.byNcmID = ncm
+        self.byQQMid = qq
+        self.byTitleToken = titles
+    }
+
+    func entry(ncmID: String?, qqMid: String?) -> AMLLLyricsIndexEntry? {
+        if let ncmID, let idx = byNcmID[ncmID] { return entries[idx] }
+        if let qqMid, let idx = byQQMid[qqMid] { return entries[idx] }
+        return nil
+    }
+
+    func titleCandidates(for track: Track) -> [AMLLLyricsIndexEntry] {
+        let target = RecordingTarget(track: track)
+        var seen = Set<Int>()
+        var result: [AMLLLyricsIndexEntry] = []
+        for name in target.names {
+            guard let indices = byTitleToken[name] else { continue }
+            for idx in indices where seen.insert(idx).inserted {
+                result.append(entries[idx])
+            }
+        }
+        return result
+    }
+}
+
 /// The index is a few megabytes; it is refreshed at most daily and kept on
 /// disk, and a stale copy still serves when the network fails.
 actor AMLLLyricsIndex {
@@ -253,8 +340,8 @@ actor AMLLLyricsIndex {
     private static let maxAge: TimeInterval = 24 * 3600
     private static let retryDelay: TimeInterval = 10 * 60
 
-    private var cached: (entries: [AMLLLyricsIndexEntry], date: Date)?
-    private var loading: Task<[AMLLLyricsIndexEntry]?, Never>?
+    private var cached: (lookup: AMLLLyricsLookup, date: Date)?
+    private var loading: Task<AMLLLyricsLookup?, Never>?
     private var lastFailure: Date?
 
     func evictMemoryCache() {
@@ -268,9 +355,13 @@ actor AMLLLyricsIndex {
     }
 
     func entries() async -> [AMLLLyricsIndexEntry]? {
+        await lookup()?.entries
+    }
+
+    func lookup() async -> AMLLLyricsLookup? {
         if cached == nil, let disk = readDisk() { cached = disk }
-        if let cached, Date().timeIntervalSince(cached.date) < Self.maxAge { return cached.entries }
-        if let lastFailure, Date().timeIntervalSince(lastFailure) < Self.retryDelay { return cached?.entries }
+        if let cached, Date().timeIntervalSince(cached.date) < Self.maxAge { return cached.lookup }
+        if let lastFailure, Date().timeIntervalSince(lastFailure) < Self.retryDelay { return cached?.lookup }
         if loading == nil {
             loading = Task { await Self.download() }
         }
@@ -278,31 +369,32 @@ actor AMLLLyricsIndex {
         loading = nil
         guard let downloaded else {
             lastFailure = Date()
-            return cached?.entries
+            return cached?.lookup
         }
         return downloaded
     }
 
-    private func store(_ text: String) -> [AMLLLyricsIndexEntry]? {
+    private func store(_ text: String) -> AMLLLyricsLookup? {
         let entries = AMLLLyricsIndexEntry.parse(jsonl: text)
         guard !entries.isEmpty else { return nil }
-        cached = (entries, Date())
+        let built = AMLLLyricsLookup(entries: entries)
+        cached = (built, Date())
         if let fileURL {
             try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? Data(text.utf8).write(to: fileURL, options: .atomic)
         }
-        return entries
+        return built
     }
 
-    private func readDisk() -> (entries: [AMLLLyricsIndexEntry], date: Date)? {
+    private func readDisk() -> (lookup: AMLLLyricsLookup, date: Date)? {
         guard let fileURL, let data = try? Data(contentsOf: fileURL),
               let date = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         else { return nil }
         let entries = AMLLLyricsIndexEntry.parse(jsonl: String(decoding: data, as: UTF8.self))
-        return entries.isEmpty ? nil : (entries, date)
+        return entries.isEmpty ? nil : (AMLLLyricsLookup(entries: entries), date)
     }
 
-    private static func download() async -> [AMLLLyricsIndexEntry]? {
+    private static func download() async -> AMLLLyricsLookup? {
         for link in urls {
             guard let url = URL(string: link) else { continue }
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
@@ -310,7 +402,7 @@ actor AMLLLyricsIndex {
             request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { continue }
-            if let entries = await shared.store(String(decoding: data, as: UTF8.self)) { return entries }
+            if let built = await shared.store(String(decoding: data, as: UTF8.self)) { return built }
         }
         return nil
     }

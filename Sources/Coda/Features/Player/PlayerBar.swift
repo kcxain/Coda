@@ -1,18 +1,73 @@
+import Combine
+import QuartzCore
 import SwiftUI
 
-/// Window-owned chrome delegates all content and sizing to the shared dock.
-#if os(macOS)
-struct PlayerBar: View {
-    var body: some View {
-        DockedPlayerBar()
-            .modifier(DesktopFloatingSurface())
-            .modifier(NowPlayingZoomSourceReporter(cornerRadius: 26))
-            .padding(.horizontal, Theme.Layout.playerBarHorizontalMargin)
-            .padding(.bottom, Theme.Layout.playerBarBottomMargin)
+/// Isolated volume observer so dragging the volume slider only updates volume
+/// controls instead of rebuilding `PlayerBar` or `NowPlayingView`.
+@MainActor
+final class PlayerVolumeState: ObservableObject {
+    static let shared = PlayerVolumeState()
+    @Published private(set) var volume: Float
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        let player = PlayerService.shared
+        volume = player.volume
+        cancellable = player.$volume
+            .removeDuplicates()
+            .sink { [weak self] value in
+                guard let self, self.volume != value else { return }
+                self.volume = value
+            }
     }
 }
 
-#endif
+/// Focused state slice for `AdaptiveCapsulePlayerBar`, excluding volume,
+/// lyrics, quality badges, and playback progress ticks.
+@MainActor
+private final class AdaptivePlayerBarState: ObservableObject {
+    struct Snapshot: Equatable {
+        var currentTrack: Track?
+        var isPlaying: Bool
+        var showsPlaybackLoading: Bool
+        var isFMMode: Bool
+        var queueOrder: QueueOrder
+        var shuffleEnabled: Bool
+        var repeatMode: RepeatMode
+        var activePanel: RightPanel?
+    }
+
+    static let shared = AdaptivePlayerBarState()
+    @Published private(set) var snapshot: Snapshot
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        snapshot = Self.capture()
+        cancellable = PlayerService.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let next = Self.capture()
+                    if next != self.snapshot { self.snapshot = next }
+                }
+            }
+    }
+
+    private static func capture() -> Snapshot {
+        let player = PlayerService.shared
+        return Snapshot(
+            currentTrack: player.currentTrack,
+            isPlaying: player.isPlaying,
+            showsPlaybackLoading: player.showsPlaybackLoading,
+            isFMMode: player.isFMMode,
+            queueOrder: player.queueOrder,
+            shuffleEnabled: player.shuffleEnabled,
+            repeatMode: player.repeatMode,
+            activePanel: player.activePanel
+        )
+    }
+}
 
 /// Apple Music-inspired adaptive center player capsule inside `LandscapeChromeBar`
 /// for Mac and iPad wide windows:
@@ -23,18 +78,22 @@ struct PlayerBar: View {
 struct AdaptiveCapsulePlayerBar: View {
     var transitionNamespace: Namespace.ID? = nil
 
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
+    private var player: PlayerService { .shared }
+    @ObservedObject private var state = AdaptivePlayerBarState.shared
+    @Environment(\.openDestination) private var openDestination
+    @State private var isScrubbing = false
+    @State private var lastScrubEndedAt: CFTimeInterval = 0
     #if os(iOS)
     @State private var favoriteSheetTrack: Track?
     #endif
 
+    private var hasCurrentTrack: Bool { state.snapshot.currentTrack != nil }
+
     private var orderActive: Bool {
         #if os(macOS)
-        player.queueOrder != .listed
+        state.snapshot.queueOrder != .listed
         #else
-        player.shuffleEnabled
+        state.snapshot.shuffleEnabled
         #endif
     }
 
@@ -52,7 +111,6 @@ struct AdaptiveCapsulePlayerBar: View {
             let usesAppleMusicSplit = width >= 420
             let showsFullTransport = width >= 520
             let showsPanelButtons = width >= 480
-            let showsDesktopLyricsInline = width >= 600
             HStack(spacing: usesAppleMusicSplit ? 4 : 8) {
                 if usesAppleMusicSplit {
                     leftTransportCluster(showsOrderAndRepeat: showsFullTransport)
@@ -60,7 +118,6 @@ struct AdaptiveCapsulePlayerBar: View {
                         .padding(.trailing, 8)
                     centerTrackDisplay(
                         showsInlineMore: true,
-                        showsDesktopLyrics: showsDesktopLyricsInline,
                         showsPlaybackControlsInMenu: !showsFullTransport,
                         showsPlaybackPanelsInMenu: !showsPanelButtons
                     )
@@ -70,7 +127,6 @@ struct AdaptiveCapsulePlayerBar: View {
                 } else {
                     centerTrackDisplay(
                         showsInlineMore: false,
-                        showsDesktopLyrics: false,
                         showsPlaybackControlsInMenu: true,
                         showsPlaybackPanelsInMenu: true
                     )
@@ -84,7 +140,11 @@ struct AdaptiveCapsulePlayerBar: View {
         }
         .frame(height: LandscapeChromeBar.height)
         .blocksTouchPassThrough(in: Capsule())
+        #if os(macOS)
+        .modifier(FloatingGlassSurface(shape: Capsule(), interactive: false, isZoomSource: transitionNamespace != nil))
+        #else
         .modifier(FloatingGlassSurface(shape: Capsule(), interactive: true, isZoomSource: transitionNamespace != nil))
+        #endif
         .modifier(CapsuleZoomSource(namespace: transitionNamespace))
         .simultaneousGesture(expandGesture)
         #if os(iOS)
@@ -97,39 +157,40 @@ struct AdaptiveCapsulePlayerBar: View {
     // MARK: - Left transport cluster (Apple Music style)
 
     private func leftTransportCluster(showsOrderAndRepeat: Bool) -> some View {
-        HStack(spacing: 2) {
+        let snap = state.snapshot
+        return HStack(spacing: 2) {
             if showsOrderAndRepeat {
                 AppleMusicPillIconButton(
-                    icon: player.isFMMode ? "trash" : "shuffle",
-                    label: player.isFMMode ? "不喜欢" : "随机播放",
+                    icon: snap.isFMMode ? "trash" : "shuffle",
+                    label: snap.isFMMode ? "不喜欢" : "随机播放",
                     size: 13.5,
-                    active: !player.isFMMode && orderActive,
-                    disabled: !player.hasCurrentTrack
+                    active: !snap.isFMMode && orderActive,
+                    disabled: !hasCurrentTrack
                 ) {
-                    if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+                    if snap.isFMMode { player.fmTrash() } else { cycleOrder() }
                 }
             }
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack || player.isFMMode,
+                                  disabled: !hasCurrentTrack || snap.isFMMode,
                                   action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: snap.isPlaying, isLoading: snap.showsPlaybackLoading,
                                   size: 21, width: 34, tint: .primary, height: 36,
                                   action: player.togglePlayPause)
-                .disabled(!player.hasCurrentTrack)
-                .opacity(player.hasCurrentTrack ? 1 : 0.4)
+                .disabled(!hasCurrentTrack)
+                .opacity(hasCurrentTrack ? 1 : 0.4)
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack,
+                                  disabled: !hasCurrentTrack,
                                   action: player.next)
             if showsOrderAndRepeat {
                 AppleMusicPillIconButton(
-                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                    icon: snap.repeatMode == .one ? "repeat.1" : "repeat",
                     label: "循环模式",
                     size: 13.5,
-                    active: player.repeatMode != .off,
-                    disabled: !player.hasCurrentTrack || player.isFMMode
+                    active: snap.repeatMode != .off,
+                    disabled: !hasCurrentTrack || snap.isFMMode
                 ) {
                     player.cycleRepeatMode()
                 }
@@ -142,15 +203,27 @@ struct AdaptiveCapsulePlayerBar: View {
 
     private func centerTrackDisplay(
         showsInlineMore: Bool,
-        showsDesktopLyrics: Bool,
         showsPlaybackControlsInMenu: Bool,
         showsPlaybackPanelsInMenu: Bool
     ) -> some View {
-        ZStack(alignment: .bottom) {
+        let currentTrack = state.snapshot.currentTrack
+        return ZStack(alignment: .bottom) {
             HStack(spacing: 4) {
-                HStack(spacing: 9) {
+                // Full-area hit target behind artwork/title/subtitle eliminates dead click gaps
+                // while keeping the inline favorite star clickable independently on top.
+                ZStack(alignment: .leading) {
                     Button(action: showNowPlaying) {
-                        CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(nowPlayingAccessibilityLabel)
+                    .accessibilityHint("打开正在播放")
+                    .accessibilityIdentifier("iPadOpenNowPlaying")
+
+                    HStack(spacing: 9) {
+                        CachedAsyncImage(url: currentTrack?.album.picUrl?.resizedImageURL(128))
                             .frame(width: 32, height: 32)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .overlay(
@@ -158,53 +231,37 @@ struct AdaptiveCapsulePlayerBar: View {
                                     .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                             )
                             .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(nowPlayingAccessibilityLabel)
-                    .accessibilityHint("打开正在播放")
-                    .accessibilityIdentifier("iPadOpenNowPlaying")
+                            .allowsHitTesting(false)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            Button(action: showNowPlaying) {
-                                Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 4) {
+                                Text(currentTrack?.name ?? String(localized: "未在播放"))
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                            }
-                            .buttonStyle(.plain)
+                                    .allowsHitTesting(false)
 
-                            if let track = player.currentTrack {
-                                inlineFavoriteStar(for: track)
+                                if let track = currentTrack {
+                                    InlineFavoriteStarButton(track: track) {
+                                        #if os(macOS)
+                                        AddToPlaylistPresenter.shared.track = track
+                                        #else
+                                        favoriteSheetTrack = track
+                                        #endif
+                                    }
+                                }
                             }
-                        }
 
-                        Button(action: showNowPlaying) {
                             Text(subtitleText)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .allowsHitTesting(false)
                         }
-                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.bottom, 5)
-
-                #if os(macOS)
-                if showsInlineMore, showsDesktopLyrics {
-                    AppleMusicPillIconButton(
-                        icon: "inset.filled.bottomthird.square",
-                        label: "桌面歌词",
-                        size: 16.5,
-                        active: settings.showDesktopLyrics,
-                        inactiveOpacity: 0.65,
-                        disabled: !player.hasCurrentTrack
-                    ) {
-                        settings.showDesktopLyrics.toggle()
-                    }
-                }
-                #endif
 
                 if showsInlineMore {
                     moreMenuButton(
@@ -215,16 +272,19 @@ struct AdaptiveCapsulePlayerBar: View {
             }
             .frame(height: LandscapeChromeBar.height)
 
-            AppleMusicCapsuleScrubber()
-                .padding(.bottom, 2)
-                .disabled(!player.hasCurrentTrack)
-                .opacity(player.hasCurrentTrack ? 1 : 0.3)
+            AppleMusicCapsuleScrubber(
+                isScrubbing: $isScrubbing,
+                lastScrubEndedAt: $lastScrubEndedAt
+            )
+            .padding(.bottom, 2)
+            .disabled(!hasCurrentTrack)
+            .opacity(hasCurrentTrack ? 1 : 0.3)
         }
         .frame(height: LandscapeChromeBar.height)
     }
 
     private var subtitleText: String {
-        guard let track = player.currentTrack else { return "Coda" }
+        guard let track = state.snapshot.currentTrack else { return "Coda" }
         let artist = track.artistNames
         let album = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !artist.isEmpty, !album.isEmpty {
@@ -234,36 +294,8 @@ struct AdaptiveCapsulePlayerBar: View {
     }
 
     @ViewBuilder
-    private func inlineFavoriteStar(for track: Track) -> some View {
-        let liked = account.isLiked(track.id)
-        let provider = account.provider(for: track)
-        let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
-        if canCollect {
-            Button {
-                #if os(macOS)
-                AddToPlaylistPresenter.shared.track = track
-                #else
-                favoriteSheetTrack = track
-                #endif
-            } label: {
-                Image(systemName: liked ? "star.fill" : "star")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("收藏")
-            .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
-            #if os(macOS)
-            .help(String(localized: "收藏"))
-            #endif
-        }
-    }
-
-    @ViewBuilder
     private func moreMenuButton(showsPlaybackControls: Bool, showsPlaybackPanels: Bool) -> some View {
-        if let track = player.currentTrack {
+        if let track = state.snapshot.currentTrack {
             NowPlayingTrackMoreMenu(
                 track: track,
                 tint: .primary,
@@ -271,7 +303,8 @@ struct AdaptiveCapsulePlayerBar: View {
                 showsLyricsAdjustment: false,
                 showsPlaybackControls: showsPlaybackControls,
                 showsPlaybackPanels: showsPlaybackPanels,
-                compactButtonSize: 32
+                compactButtonSize: 32,
+                onOpenDestination: openDestination.callAsFunction
             )
             .frame(width: 32, height: 36)
         } else {
@@ -287,14 +320,15 @@ struct AdaptiveCapsulePlayerBar: View {
     // MARK: - Right utility cluster (Lyrics / Queue / AirPlay / Volume)
 
     private func rightUtilityCluster(showsPanelButtons: Bool) -> some View {
-        HStack(spacing: 4) {
+        let snap = state.snapshot
+        return HStack(spacing: 4) {
             if showsPanelButtons {
                 AppleMusicPillIconButton(
                     icon: "quote.bubble",
                     label: "歌词",
                     size: 16.5,
-                    active: player.activePanel == .lyrics,
-                    disabled: !player.hasCurrentTrack
+                    active: snap.activePanel == .lyrics,
+                    disabled: !hasCurrentTrack
                 ) {
                     player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
                 }
@@ -302,8 +336,8 @@ struct AdaptiveCapsulePlayerBar: View {
                     icon: "list.bullet",
                     label: "播放列表",
                     size: 16.5,
-                    active: player.activePanel == .queue,
-                    disabled: !player.hasCurrentTrack || player.isFMMode
+                    active: snap.activePanel == .queue,
+                    disabled: !hasCurrentTrack || snap.isFMMode
                 ) {
                     player.activePanel = player.activePanel == .queue ? nil : .queue
                 }
@@ -326,20 +360,21 @@ struct AdaptiveCapsulePlayerBar: View {
     // MARK: - Compact fallback controls (narrow wide windows 760–880pt)
 
     private func compactTrailingControls(showsMore: Bool) -> some View {
-        HStack(spacing: 0) {
+        let snap = state.snapshot
+        return HStack(spacing: 0) {
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack || player.isFMMode,
+                                  disabled: !hasCurrentTrack || snap.isFMMode,
                                   action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
+            PlayerPlayPauseButton(isPlaying: snap.isPlaying, isLoading: snap.showsPlaybackLoading,
                                   size: 19, width: 32, tint: .primary, height: 36,
                                   action: player.togglePlayPause)
-                .disabled(!player.hasCurrentTrack)
-                .opacity(player.hasCurrentTrack ? 1 : 0.4)
+                .disabled(!hasCurrentTrack)
+                .opacity(hasCurrentTrack ? 1 : 0.4)
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack,
+                                  disabled: !hasCurrentTrack,
                                   action: player.next)
             if showsMore {
                 moreMenuButton(showsPlaybackControls: true, showsPlaybackPanels: true)
@@ -348,14 +383,17 @@ struct AdaptiveCapsulePlayerBar: View {
     }
 
     private var nowPlayingAccessibilityLabel: String {
-        let title = player.currentTrack?.name ?? String(localized: "正在播放")
-        guard let artist = player.currentTrack?.artistNames, !artist.isEmpty else { return title }
+        let title = state.snapshot.currentTrack?.name ?? String(localized: "正在播放")
+        guard let artist = state.snapshot.currentTrack?.artistNames, !artist.isEmpty else { return title }
         return "\(title)，\(artist)"
     }
 
     private var expandGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 12)
             .onEnded { value in
+                guard !isScrubbing, !player.isScrubbing,
+                      CACurrentMediaTime() - lastScrubEndedAt > 0.2,
+                      abs(value.translation.height) > abs(value.translation.width) else { return }
                 #if os(iOS)
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
@@ -369,7 +407,7 @@ struct AdaptiveCapsulePlayerBar: View {
     }
 
     private func showNowPlaying() {
-        guard player.hasCurrentTrack else { return }
+        guard hasCurrentTrack else { return }
         #if os(iOS)
         if #available(iOS 18.0, *) {
             player.showNowPlaying = true
@@ -390,6 +428,35 @@ struct AdaptiveCapsulePlayerBar: View {
             content.nowPlayingTransitionSource(in: namespace)
             #else
             content.modifier(NowPlayingZoomSourceReporter(cornerRadius: LandscapeChromeBar.height / 2))
+            #endif
+        }
+    }
+}
+
+/// Isolated observer for the favorite star so library/account updates only
+/// redraw this 18pt star instead of the whole `AdaptiveCapsulePlayerBar`.
+private struct InlineFavoriteStarButton: View {
+    let track: Track
+    let action: () -> Void
+    @EnvironmentObject private var account: AccountStore
+
+    var body: some View {
+        let liked = account.isLiked(track.id)
+        let provider = account.provider(for: track)
+        let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
+        if canCollect {
+            Button(action: action) {
+                Image(systemName: liked ? "star.fill" : "star")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("收藏")
+            .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
+            #if os(macOS)
+            .help(String(localized: "收藏"))
             #endif
         }
     }
@@ -441,6 +508,9 @@ private struct AppleMusicPillIconButton: View {
 /// Ultra-slim interactive progress bar running directly along the bottom of the
 /// center track block, matching Apple Music's floating pill scrubber.
 private struct AppleMusicCapsuleScrubber: View {
+    @Binding var isScrubbing: Bool
+    @Binding var lastScrubEndedAt: CFTimeInterval
+
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
@@ -482,11 +552,11 @@ private struct AppleMusicCapsuleScrubber: View {
             .onHover { hovering in
                 withAnimation(.easeOut(duration: 0.15)) { isHovering = hovering }
             }
-            .gesture(scrubGesture(width: width, minimumDistance: 0))
+            .highPriorityGesture(scrubGesture(width: width, minimumDistance: 0))
             #else
             // On iPadOS 16, requiring a brief horizontal drag prevents the
             // bottom strip from stealing finger taps aimed at the track title.
-            .gesture(scrubGesture(width: width, minimumDistance: 6))
+            .highPriorityGesture(scrubGesture(width: width, minimumDistance: 6))
             #endif
             .task(id: TickKey(running: updatesContinuously, width: Int(width))) {
                 guard updatesContinuously else { return }
@@ -520,6 +590,7 @@ private struct AppleMusicCapsuleScrubber: View {
                     dragDuration = player.duration
                     dragTrackID = player.currentTrack?.id
                     isDragging = true
+                    isScrubbing = true
                     player.isScrubbing = true
                 }
                 guard dragTrackID == player.currentTrack?.id else {
@@ -539,133 +610,19 @@ private struct AppleMusicCapsuleScrubber: View {
     }
 
     private func cancelScrub() {
+        if isDragging {
+            lastScrubEndedAt = CACurrentMediaTime()
+        }
         isDragging = false
+        isScrubbing = false
         player.isScrubbing = false
         dragTrackID = nil
     }
 }
 
-/// One row on Mac and iPad, fitted to the space remaining beside the sidebar.
-private struct DockedPlayerBar: View {
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
+// MARK: - QueueOrder presentation
 
-    var body: some View {
-        GeometryReader { proxy in
-            let showsProgress = proxy.size.width >= Theme.Layout.playerBarProgressMinimumWidth
-            HStack(spacing: Theme.Spacing.component) {
-                trackSummary
-                    .frame(maxWidth: showsProgress ? 180 : .infinity, alignment: .leading)
-                if showsProgress {
-                    ScrubberLane()
-                        .frame(minWidth: 140, maxWidth: .infinity)
-                        .disabled(!player.hasCurrentTrack)
-                        .opacity(player.hasCurrentTrack ? 1 : 0.4)
-                }
-                controls(showsPanelControls: proxy.size.width >= 640)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 16)
-            .frame(width: proxy.size.width, height: Theme.Layout.playerBarHeight)
-        }
-        .frame(height: Theme.Layout.playerBarHeight)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var trackSummary: some View {
-        Button {
-            guard player.hasCurrentTrack else { return }
-            #if os(iOS)
-            if #available(iOS 18.0, *) {
-                player.showNowPlaying = true
-            } else {
-                withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
-            }
-            #else
-            withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
-            #endif
-        } label: {
-            HStack(spacing: Theme.Spacing.control) {
-                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                    .modifier(PlayerArtworkFrame(size: 40, style: .dock))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(player.currentTrack?.name ?? String(localized: "未在播放"))
-                        .font(Theme.Typography.trackTitle)
-                        .frame(height: 18)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(player.currentTrack?.artistNames ?? "Coda")
-                        .font(Theme.Typography.secondary)
-                        .frame(height: 16)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("打开完整播放器")
-        .accessibilityIdentifier("iPadOpenNowPlaying")
-    }
-
-    private func controls(showsPanelControls: Bool) -> some View {
-        HStack(spacing: 0) {
-            favoriteButton
-            PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 24,
-                                  width: 44, tint: .primary, height: 44,
-                                  disabled: player.isFMMode, action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
-                                  size: 26, width: 44, tint: .primary, height: 44,
-                                  action: player.togglePlayPause)
-                .accessibilityIdentifier("iPadPlayPauseButton")
-            PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 24,
-                                  width: 44, tint: .primary, height: 44, action: player.next)
-            CurrentPlaybackDeviceButton(showsName: false, tint: .primary)
-            #if os(macOS)
-            VolumeControl(controlWidth: 44)
-            if showsPanelControls {
-                PlayerTransportButton(icon: "quote.bubble", label: "歌词", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .lyrics) {
-                    player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
-                }
-                PlayerTransportButton(icon: "inset.filled.bottomthird.square", label: "桌面歌词", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: settings.showDesktopLyrics) {
-                    settings.showDesktopLyrics.toggle()
-                }
-                PlayerTransportButton(icon: "list.bullet", label: "播放列表", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .queue, disabled: player.isFMMode) {
-                    player.activePanel = player.activePanel == .queue ? nil : .queue
-                }
-            }
-            #endif
-            if let track = player.currentTrack {
-                NowPlayingTrackMoreMenu(track: track, tint: .primary,
-                                        accessibilityID: "iPadDockMoreMenu", showsLyricsAdjustment: false,
-                                        showsPlaybackControls: true, showsPlaybackPanels: !showsPanelControls)
-            } else {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 22, weight: .medium))
-                    .frame(width: 44, height: 44)
-                    .accessibilityHidden(true)
-            }
-        }
-        .disabled(!player.hasCurrentTrack)
-        .opacity(player.hasCurrentTrack ? 1 : 0.4)
-    }
-
-    private var favoriteButton: some View {
-        PlayerFavoriteButton(track: player.currentTrack, size: 22, side: 44)
-    }
-}
-
-// MARK: - Icon button
 #if os(macOS)
-
 /// How the one queue-order control presents each state. Here rather than on
 /// the enum itself so `QueueOrder` stays a pure Core type: three transports
 /// (this bar, the now-playing page, the Dock menu) read the same two answers.
@@ -687,46 +644,6 @@ extension QueueOrder {
     }
 }
 #endif
-
-struct PlayerIconButton: View {
-    let icon: String
-    var size: CGFloat = 14
-    var isActive = false
-    var disabled = false
-    let action: () -> Void
-
-    @State private var isHovering = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Button(action: action) {
-            Group {
-                Image(systemName: icon)
-                    .modifier(PlayerSymbolTransition(symbol: icon))
-                    .font(.system(size: size, weight: .medium))
-                    .foregroundStyle(isActive ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.primary))
-            }
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(backgroundColor)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .disabled(disabled)
-        .opacity(disabled ? 0.35 : 1)
-        .onHover { isHovering = $0 }
-        .animation(AppAnimation.quick, value: isHovering)
-    }
-
-    private var backgroundColor: Color {
-        let base: Color = colorScheme == .dark ? .white : .black
-        if isHovering, !disabled { return base.opacity(0.08) }
-        if isActive { return base.opacity(0.05) }
-        return .clear
-    }
-}
 
 /// Shared collect glyph for song rows, the full player and playback controls.
 /// Filled while the song is in the platform's 「我喜欢」 list.
@@ -834,15 +751,7 @@ struct LikeButton: View {
     }
 }
 
-// MARK: - Scrubber
-
-/// Reuse the detail player's rail, time layout and seek handling on the dock.
-struct ScrubberLane: View {
-    var body: some View {
-        NowPlayingScrubber(showsRemainingTime: true, tint: .primary, showsQualityControl: false, alignsWithTrackSummary: true)
-            .frame(maxWidth: 460)
-    }
-}
+// MARK: - Volume
 
 /// The system-volume adapter supplies its observed level on iOS.
 struct PlayerVolumeIcon: View {
@@ -867,28 +776,15 @@ struct PlayerVolumeIcon: View {
     }
 }
 
-// MARK: - Volume
-
 struct VolumeControl: View {
-    var controlWidth: CGFloat = 26
+    var controlWidth: CGFloat = 32
     var filled = false
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var volumeState = PlayerVolumeState.shared
     @State private var showPopover = false
 
     var body: some View {
-        Group {
-            if controlWidth == 44 {
-                PlayerTransportButton(icon: volumeIcon, label: "音量", size: 19,
-                                      width: 44, tint: .primary, height: 44) {
-                    showPopover.toggle()
-                }
-            } else if controlWidth >= 32 {
-                AppleMusicPillIconButton(icon: volumeIcon, label: "音量", size: 16.5) {
-                    showPopover.toggle()
-                }
-            } else {
-                PlayerIconButton(icon: volumeIcon, size: 13) { showPopover.toggle() }
-            }
+        AppleMusicPillIconButton(icon: volumeIcon, label: "音量", size: 16.5) {
+            showPopover.toggle()
         }
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VolumeSlider()
@@ -899,7 +795,7 @@ struct VolumeControl: View {
     }
 
     private var volumeIcon: String {
-        let base: String = switch player.volume {
+        let base: String = switch volumeState.volume {
         case 0: "speaker.slash"
         case ..<0.4: "speaker.wave.1"
         case ..<0.75: "speaker.wave.2"
@@ -910,71 +806,18 @@ struct VolumeControl: View {
 }
 
 struct VolumeSlider: View {
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var volumeState = PlayerVolumeState.shared
 
     var body: some View {
         PlayerSlider(
-            fraction: Double(player.volume), axis: .vertical, fillColor: .primary,
+            fraction: Double(volumeState.volume), axis: .vertical, fillColor: .primary,
             trackColor: .primary.opacity(NowPlayingSliderStyle.trackOpacity),
-            onChanged: { player.volume = Float($0) },
-            onEnded: { player.volume = Float($0) }
+            onChanged: { PlayerService.shared.volume = Float($0) },
+            onEnded: { PlayerService.shared.volume = Float($0) }
         )
         .frame(width: 22, height: 110)
     }
-
 }
-
-#if os(iOS)
-/// Align the window-owned dock with the detail column without making the
-/// navigation hierarchy observe every split-view geometry update.
-struct IPadMainColumnPlayerBar: View {
-    @ObservedObject var geometry: MainColumnGeometry
-
-    var body: some View {
-        Group {
-            // A zero-width proposal still lets the fixed-size transport
-            // buttons draw outside the window during the first scene layout.
-            if geometry.layout.width > 0 {
-                IPadDockedPlayerBar()
-                    // Preserve artwork and native controls across rotation;
-                    // changing identity on every width update flashes the dock.
-                    .transaction { $0.animation = nil }
-                    .padding(.horizontal, Theme.Layout.iPadPlayerBarHorizontalMargin)
-                    .padding(.bottom, Theme.Layout.iPadPlayerBarBottomMargin)
-                    .frame(width: geometry.layout.width)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-        }
-    }
-}
-
-/// Same shape and contrast rules on supported iPadOS versions; the OS only
-/// changes the material implementation.
-struct IPadFloatingSurface: ViewModifier {
-    var isZoomSource = false
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Layout.iPadChromeCornerRadius, style: .continuous)
-        // Sidebar, back button and dock all float over the page.
-        content
-            .blocksTouchPassThrough(in: shape)
-            .modifier(FloatingGlassSurface(shape: shape, isZoomSource: isZoomSource))
-    }
-}
-
-/// A floating playback surface shared by all iPad destinations.
-struct IPadDockedPlayerBar: View {
-    @Environment(\.nowPlayingTransitionNamespace) private var transitionNamespace
-
-    var body: some View {
-        DockedPlayerBar()
-            .modifier(IPadFloatingSurface(isZoomSource: transitionNamespace != nil))
-            .nowPlayingTransitionSource(in: transitionNamespace)
-            .accessibilityIdentifier("iPadPlayerDock")
-    }
-}
-
-#endif
 
 /// One transport row for iPhone and iPad, in either orientation.
 struct PlayerTransportControls: View {

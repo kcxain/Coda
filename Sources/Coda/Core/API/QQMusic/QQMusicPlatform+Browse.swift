@@ -126,7 +126,7 @@ extension QQMusicPlatform: PlatformSearching, PlatformSearchKeywords {
         case .albums: (listKey, searchType) = ("item_album", 2)
         case .playlists: (listKey, searchType) = ("item_songlist", 3)
         }
-        let pageSize = 20
+        let pageSize = min(max(limit, 20), 50)
         var start = max(offset, 0) % pageSize
         var next = max(offset, 0) / pageSize + 1
         var items: [[String: Any]] = []
@@ -299,6 +299,10 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
     private func libraryCredential() async -> QQCollectionCredential? {
         guard var cred = client.collectionCredential() else { return nil }
         if !cred.encryptedID.isEmpty { return cred }
+        if let cached = client.cachedEncryptedID(for: cred.id) {
+            cred.encryptedID = cached
+            return cred
+        }
         if let json = try? await client.httpGet(
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&format=json",
             cookie: cred.cookie
@@ -306,6 +310,7 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
             let enc = QQMusicHelpers.str(((json["data"] as? [String: Any])?["creator"] as? [String: Any])?["encrypt_uin"])
             if QQMusicHelpers.int(json["code"]) == 0, !enc.isEmpty {
                 cred.encryptedID = enc
+                client.rememberEncryptedID(enc, for: cred.id)
             }
         }
         return cred
@@ -571,10 +576,20 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
         return (songs, credits)
     }
 
+    private func fetchPlaylistSubscribedOptional(tid: Int, cred: QQCollectionCredential?) async -> Bool? {
+        guard let cred else { return nil }
+        return try? await fanStatus(kind: "Playlist", method: "IsPlaylistFan", id: String(tid), fields: ["v_tid": [tid]], cred: cred)
+    }
+
     func loadPlaylist(_ item: ProviderPlaylist, id: Int) async throws -> PlatformPlaylistContent {
         let isRadio = item.qq?.isRadio == true
         let isChart = PlatformCatalogStore.shared.catalog.charts.contains(id)
         let isLiked = item.id == QQMusicConstants.likedPlaylistID
+        let shouldCheckSub = hasSession && !isChart && !isRadio && item.id > 0 && item.isOwned != true
+        let subCred = shouldCheckSub ? client.collectionCredential() : nil
+
+        async let subscribedTask = fetchPlaylistSubscribedOptional(tid: item.id, cred: subCred)
+
         let songs: [ProviderSong]
         var credits: QQMusicHelpers.PlaylistCredits?
 
@@ -590,11 +605,8 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
         }
 
         var updated = item
-        if hasSession && !isChart && !isRadio && item.id > 0 && item.isOwned != true {
-            if let cred = client.collectionCredential(),
-               let sub = try? await fanStatus(kind: "Playlist", method: "IsPlaylistFan", id: String(item.id), fields: ["v_tid": [item.id]], cred: cred) {
-                updated.isSubscribed = sub
-            }
+        if let sub = await subscribedTask {
+            updated.isSubscribed = sub
         }
         return PlatformPlaylistContent(
             playlist: updated,
@@ -681,33 +693,30 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
 
     func setLiked(_ song: ProviderSong, liked: Bool) async throws {
         let cred = try client.requireCollectionCredential()
-        guard let mid = song.qq?.mid, !mid.isEmpty else {
-            throw QQMusicRPCError.notFound("QQ 音乐歌曲缺少 songmid")
+        var songID = song.id
+        if songID <= 0 {
+            guard let mid = song.qq?.mid, !mid.isEmpty else {
+                throw QQMusicRPCError.notFound("QQ 音乐歌曲缺少 songmid")
+            }
+            let detail = try await client.collectionOperation(
+                module: "music.pf_song_detail_svr",
+                method: "get_song_detail_yqq",
+                params: ["song_type": 0, "song_mid": mid],
+                cred: cred
+            )
+            let track = detail["track_info"] as? [String: Any]
+            songID = QQMusicHelpers.str(track?["mid"]) == mid ? QQMusicHelpers.int(track?["id"]) : 0
         }
-        let detail = try await client.collectionOperation(
-            module: "music.pf_song_detail_svr",
-            method: "get_song_detail_yqq",
-            params: ["song_type": 0, "song_mid": mid],
-            cred: cred
-        )
-        let track = detail["track_info"] as? [String: Any]
-        let remoteID = QQMusicHelpers.str(track?["mid"]) == mid ? QQMusicHelpers.int(track?["id"]) : 0
-        guard remoteID > 0, (song.id <= 0 || song.id == remoteID) else {
+        guard songID > 0 else {
             throw QQMusicRPCError.server("QQ 音乐无法确认歌曲编号，请重新打开歌曲")
         }
-        try await mutateCollection(
-            target: liked,
-            state: { try await self.fanStatus(kind: "Song", method: "IsSongFanByMid", id: mid, fields: ["v_songMid": [mid]], cred: cred) },
-            write: {
-                let data = try await self.client.collectionOperation(
-                    module: "music.musicasset.PlaylistDetailWrite",
-                    method: liked ? "AddSonglist" : "DelSonglist",
-                    params: ["dirId": 201, "v_songInfo": [["songId": remoteID, "songType": 0]]],
-                    cred: cred
-                )
-                try self.checkCollectionResult(data, key: "retCode")
-            }
+        let data = try await client.collectionOperation(
+            module: "music.musicasset.PlaylistDetailWrite",
+            method: liked ? "AddSonglist" : "DelSonglist",
+            params: ["dirId": 201, "v_songInfo": [["songId": songID, "songType": 0]]],
+            cred: cred
         )
+        try checkCollectionResult(data, key: "retCode")
     }
 
     func createPlaylist(name: String, isPrivate: Bool) async throws -> Int {
@@ -883,14 +892,25 @@ extension QQMusicPlatform: PlatformLibrary, PlatformLikedSongs, PlatformPlaylist
     // MARK: - Album Collection & Artist Following
 
     func savedAlbums() async throws -> [AlbumSummary] {
-        let cred = try client.requireCollectionCredential()
+        var cred = try client.requireCollectionCredential()
         var albums: [ProviderAlbum] = []
         var seen = Set<String>()
         var offset = 0
+        var renewedOnce = false
         for _ in 0..<100 {
             let url = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=\(cred.id)&reqtype=2&sin=\(offset)&ein=\(offset + 99)&format=json"
-            let json = try await client.httpGet(url, cookie: cred.cookie)
-            let code = QQMusicHelpers.int(json["code"])
+            var json = try await client.httpGet(url, cookie: cred.cookie)
+            var code = QQMusicHelpers.int(json["code"])
+            if QQMusicConstants.expiredCodes.contains(code), !renewedOnce {
+                renewedOnce = true
+                if await client.renewCredential(force: true),
+                   let fresh = client.collectionCredential(),
+                   fresh.id == cred.id, fresh.key != cred.key {
+                    cred = fresh
+                    json = try await client.httpGet(url, cookie: cred.cookie)
+                    code = QQMusicHelpers.int(json["code"])
+                }
+            }
             if QQMusicConstants.expiredCodes.contains(code) {
                 throw QQMusicRPCError.authRequired("QQ 音乐登录已过期，请重新扫码登录", code: code)
             }
@@ -1104,31 +1124,32 @@ extension QQMusicPlatform: PlatformAlbumReading, PlatformArtistReading, Platform
         }
 
         let tracks = try store.tracks(songs)
-        var detailObj: [String: Any] = [
-            "id": id,
-            "name": item.name,
-            "publishTime": publishTimeMS,
-            "size": songs.count,
-        ]
-        if let cover = (item.coverURL ?? QQMusicHelpers.photoURL(mid: cleanMid))?.absoluteString {
-            detailObj["picUrl"] = cover
-        }
-        if let subType = item.releaseType { detailObj["subType"] = subType }
+        let artistSummary: ArtistSummary?
         if let lead = Self.albumLeadArtist(credit: item.artistName, songs: songs) {
             let artistID = PlatformCatalogStore.identifier(provider: .qq, kind: "artist", value: lead.id)
             if store.catalog.artists[artistID] == nil {
                 store.catalog.artists[artistID] = lead
                 store.persist()
             }
-            var artistObj: [String: Any] = ["id": artistID, "name": lead.name]
-            if let pic = (lead.coverURL ?? QQMusicHelpers.singerPhotoURL(mid: lead.id))?.absoluteString {
-                artistObj["picUrl"] = pic
-            }
-            detailObj["artist"] = artistObj
+            artistSummary = ArtistSummary(
+                id: artistID,
+                name: lead.name,
+                picUrl: (lead.coverURL ?? QQMusicHelpers.singerPhotoURL(mid: lead.id))?.absoluteString
+            )
         } else if !item.artistName.isEmpty {
-            detailObj["artist"] = ["id": 0, "name": item.artistName]
+            artistSummary = ArtistSummary(id: 0, name: item.artistName, picUrl: nil)
+        } else {
+            artistSummary = nil
         }
-        let detail = try PlatformCatalogStore.decode(AlbumDetail.self, detailObj)
+        let detail = AlbumDetail(
+            id: id,
+            name: item.name,
+            picUrl: (item.coverURL ?? QQMusicHelpers.photoURL(mid: cleanMid))?.absoluteString,
+            artist: artistSummary,
+            publishTime: publishTimeMS,
+            size: songs.count,
+            subType: item.releaseType
+        )
         return AlbumDetailResponse(album: detail, songs: tracks)
     }
 
@@ -1335,23 +1356,23 @@ extension QQMusicPlatform: PlatformToplists, PlatformRecommendedPlaylists, Platf
         return list.compactMap { QQMusicHelpers.mapFeedPlaylist($0["Playlist"] as? [String: Any])?.playlist }
     }
 
+    private static let hotPlaylistRegex = try! NSRegularExpression(
+        pattern: #""imgurl"\s*:\s*"([^"]+)".*?"dissname"\s*:\s*"([^"]*)".*?"listennum"\s*:\s*([0-9]+).*?"dissid"\s*:\s*([0-9]+)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
     private func hotPlaylists(limit: Int) async throws -> [ProviderPlaylist] {
         let lim = max(1, limit)
-        if let html = try? await client.httpGetText("https://y.qq.com/", referer: "https://y.qq.com/"),
-           let regex = try? NSRegularExpression(
-               pattern: #""imgurl"\s*:\s*"([^"]+)".*?"dissname"\s*:\s*"([^"]*)".*?"listennum"\s*:\s*([0-9]+).*?"dissid"\s*:\s*([0-9]+)"#,
-               options: [.dotMatchesLineSeparators]
-           ) {
+        if let html = try? await client.httpGetText("https://y.qq.com/", referer: "https://y.qq.com/") {
             let ns = html as NSString
             var out: [ProviderPlaylist] = []
             var seen = Set<Int>()
-            for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            for match in Self.hotPlaylistRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
                 let id = Int(ns.substring(with: match.range(at: 4))) ?? 0
                 let name = QQMusicHelpers.decodeJSONStringValue(ns.substring(with: match.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard id > 0, !name.isEmpty, seen.insert(id).inserted else { continue }
                 let img = QQMusicHelpers.normalizedImageURL(QQMusicHelpers.decodeJSONStringValue(ns.substring(with: match.range(at: 1))))
-                let count = Int(ns.substring(with: match.range(at: 3))) ?? 0
-                out.append(ProviderPlaylist(id: id, name: name, coverURL: img, trackCount: count, source: .qq))
+                out.append(ProviderPlaylist(id: id, name: name, coverURL: img, trackCount: 0, source: .qq))
                 if out.count >= lim { break }
             }
             if !out.isEmpty { return out }
@@ -1385,13 +1406,23 @@ extension QQMusicPlatform: PlatformToplists, PlatformRecommendedPlaylists, Platf
 
     private func recommendSongsGuest(limit: Int = 30) async -> [ProviderSong] {
         let per = max(8, (limit + 2) / 3)
+        let topIDs = [26, 27, 62]
+        let batches = await withTaskGroup(of: (Int, [ProviderSong]).self) { group in
+            for (idx, topid) in topIDs.enumerated() {
+                group.addTask { @MainActor in
+                    let list = (try? await self.topListSongs(topid: topid, limit: per)) ?? []
+                    return (idx, list)
+                }
+            }
+            var slots: [[ProviderSong]] = Array(repeating: [], count: topIDs.count)
+            for await (idx, list) in group { slots[idx] = list }
+            return slots
+        }
         var songs: [ProviderSong] = []
         var seen = Set<String>()
-        for topid in [26, 27, 62] {
-            if let list = try? await topListSongs(topid: topid, limit: per) {
-                for s in list where seen.insert(s.platformHandle).inserted {
-                    songs.append(s)
-                }
+        for batch in batches {
+            for s in batch where seen.insert(s.platformHandle).inserted {
+                songs.append(s)
             }
         }
         return Array(songs.prefix(limit))
@@ -1489,16 +1520,17 @@ extension QQMusicPlatform: PlatformToplists, PlatformRecommendedPlaylists, Platf
     }
 
     func personalFM() async throws -> [Track] {
-        guard fmPage <= 100 else { return [] }
+        let page = (1...100).contains(fmPage) ? fmPage : 1
         let cred = try client.requireCollectionCredential()
         let data = try await client.collectionOperation(
             module: "music.recommend.TrackRelationServer",
             method: "GetRadarSong",
-            params: ["Page": fmPage, "ReqType": 0, "FavSongs": [] as [Any], "EntranceSongs": [] as [Any]],
+            params: ["Page": page, "ReqType": 0, "FavSongs": [] as [Any], "EntranceSongs": [] as [Any]],
             cred: cred
         )
         let rows = (data["VecSongs"] as? [[String: Any]] ?? []).compactMap { $0["Track"] as? [String: Any] }
-        fmPage = (data["HasMore"] as? Bool) == true ? fmPage + 1 : 101
+        let hasMore = (data["HasMore"] as? Bool) == true
+        fmPage = (hasMore && page < 100) ? (page + 1) : 1
         let songs = rows.compactMap { QQMusicHelpers.mapSong(QQMusicHelpers.unwrapSong($0)) }
         return try PlatformCatalogStore.shared.tracks(songs)
     }
@@ -1713,7 +1745,12 @@ extension QQMusicPlatform: PlatformCloudDrive, PlatformRankingPeriods {
     func cloudSongs() async throws -> CloudPage {
         let cred = try client.requireCollectionCredential()
         let store = PlatformCatalogStore.shared
-        var items: [CloudSongItem] = []
+        enum Entry {
+            case matched(ProviderSong)
+            case unmatched(CloudSongItem)
+        }
+        var entries: [Entry] = []
+        var matchedSongs: [ProviderSong] = []
         var seen = Set<String>()
 
         for page in 1...10 {
@@ -1724,7 +1761,7 @@ extension QQMusicPlatform: PlatformCloudDrive, PlatformRankingPeriods {
                 cred: cred
             )
             let rows = data["info_list"] as? [[String: Any]] ?? []
-            let prev = items.count
+            let prev = entries.count
             for (index, row) in rows.enumerated() {
                 let rawFileID = QQMusicHelpers.str(row["file_id"])
                 let fileID = rawFileID.isEmpty ? "\(page):\(index)" : rawFileID
@@ -1738,20 +1775,28 @@ extension QQMusicPlatform: PlatformCloudDrive, PlatformRankingPeriods {
                 let song = (row["song_info"] as? [String: Any]).flatMap { QQMusicHelpers.mapSong($0) }
                 let playable = QQMusicHelpers.int(row["matched"]) != 2 && !(song?.qq?.mid ?? "").isEmpty
                 if playable, let song {
-                    let track = try store.register(song)
-                    items.append(CloudSongItem(track: track, fileSize: 0))
+                    matchedSongs.append(song)
+                    entries.append(.matched(song))
                 } else {
                     let unmatchedID = PlatformCatalogStore.identifier(provider: .qq, kind: "cloud", value: fileID)
                     let displayName = name.isEmpty ? (song?.name ?? "") : name
-                    if let unmatched = try? PlatformCatalogStore.decode(
-                        CloudSongItem.self,
-                        ["songId": unmatchedID, "songName": displayName, "fileSize": 0]
-                    ) {
-                        items.append(unmatched)
-                    }
+                    entries.append(.unmatched(CloudSongItem(songId: unmatchedID, songName: displayName, fileSize: 0)))
                 }
             }
-            if QQMusicHelpers.int(data["has_more"]) != 1 || items.count == prev { break }
+            if QQMusicHelpers.int(data["has_more"]) != 1 || entries.count == prev { break }
+        }
+        let tracks = try store.tracks(matchedSongs)
+        var trackIndex = 0
+        var items: [CloudSongItem] = []
+        items.reserveCapacity(entries.count)
+        for entry in entries {
+            switch entry {
+            case .matched:
+                items.append(CloudSongItem(track: tracks[trackIndex], fileSize: 0))
+                trackIndex += 1
+            case .unmatched(let item):
+                items.append(item)
+            }
         }
         return CloudPage(data: items, hasMore: false, size: nil, maxSize: nil)
     }

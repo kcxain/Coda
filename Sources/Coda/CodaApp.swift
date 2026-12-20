@@ -5,23 +5,16 @@ import SwiftUI
 public struct CodaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
-    @StateObject private var player = PlayerService.shared
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var toasts = ToastCenter.shared
-    @StateObject private var shortcuts = ShortcutManager.shared
-
     public init() {}
 
     public var body: some Scene {
         Window("Coda", id: "main") {
-            MainWindow()
-                .environmentObject(player)
-                .environmentObject(account)
-                .environmentObject(settings)
-                .environmentObject(toasts)
+            MainWindowSceneContent()
+                .environmentObject(PlayerService.shared)
+                .environmentObject(AccountStore.shared)
+                .environmentObject(SettingsManager.shared)
+                .environmentObject(ToastCenter.shared)
                 .tint(Theme.accent)
-                .preferredColorScheme(settings.appearance.colorScheme)
                 .frame(minWidth: WindowLayout.minimumWidth,
                        minHeight: Theme.Layout.minWindowHeight)
         }
@@ -44,61 +37,178 @@ public struct CodaApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            CommandGroup(after: .toolbar) {
-                Button(settings.wideCoverFlowEnabled ? String(localized: "切换为一般样式") : String(localized: "切换为封面流")) {
-                    NotificationCenter.default.post(name: .toggleCoverFlow, object: nil)
-                }
-                .keyboardShortcut("\\", modifiers: .command)
-            }
-
-            CommandMenu("播放") {
-                Button(player.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
-                    player.togglePlayPause()
-                }
-                .disabled(!player.hasCurrentTrack)
-
-                Button("下一首") { player.next() }
-                    .keyboardShortcut(shortcuts.shortcut(for: .nextTrack, isGlobal: false).keyboardShortcut)
-                Button("上一首") { player.previous() }
-                    .keyboardShortcut(shortcuts.shortcut(for: .previousTrack, isGlobal: false).keyboardShortcut)
-
-                Divider()
-
-                // One shortcut for the whole queue-order cycle, like the button
-                // it mirrors: ⇧⌘S walks 列表 → 随机 → AutoMix → 列表, and the
-                // third stop is simply absent where it could do nothing.
-                Button("播放顺序") { player.cycleQueueOrder() }
-                    .keyboardShortcut(shortcuts.shortcut(for: .cycleQueueOrder, isGlobal: false).keyboardShortcut)
-                Button("循环模式") { player.cycleRepeatMode() }
-                    .keyboardShortcut(shortcuts.shortcut(for: .cycleRepeatMode, isGlobal: false).keyboardShortcut)
-
-                Divider()
-
-                SleepTimerMenu(player: player)
-
-                Divider()
-
-                Button(player.currentTrack.map { AccountStore.shared.isLiked($0.id) ? String(localized: "取消喜欢") : String(localized: "喜欢") } ?? String(localized: "喜欢")) {
-                    if let track = player.currentTrack {
-                        Task { await account.toggleLike(trackID: track.id) }
-                    }
-                }
-                .keyboardShortcut(shortcuts.shortcut(for: .toggleLike, isGlobal: false).keyboardShortcut)
-                .disabled(!player.hasCurrentTrack)
-
-                Button("歌词") {
-                    player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
-                }
-                .keyboardShortcut(shortcuts.shortcut(for: .toggleLyrics, isGlobal: false).keyboardShortcut)
-
-                Button("播放队列") {
-                    player.activePanel = player.activePanel == .queue ? nil : .queue
-                }
-                .keyboardShortcut(shortcuts.shortcut(for: .toggleQueue, isGlobal: false).keyboardShortcut)
-            }
+            CoverFlowToggleCommands()
+            PlaybackCommands()
         }
+    }
+}
 
+/// Isolates appearance observation from `CodaApp.body` so root scene
+/// construction never subscribes to `PlayerService`, `AccountStore`, or `ToastCenter`.
+private struct MainWindowSceneContent: View {
+    @ObservedObject private var appearanceState = AppAppearanceState.shared
 
+    var body: some View {
+        MainWindow()
+            .preferredColorScheme(appearanceState.colorScheme)
+    }
+}
+
+@MainActor
+private final class AppAppearanceState: ObservableObject {
+    static let shared = AppAppearanceState()
+    @Published private(set) var colorScheme: ColorScheme?
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        let settings = SettingsManager.shared
+        colorScheme = settings.appearance.colorScheme
+        cancellable = settings.$appearance
+            .map(\.colorScheme)
+            .removeDuplicates()
+            .sink { [weak self] in self?.colorScheme = $0 }
+    }
+}
+
+@MainActor
+private final class CoverFlowMenuState: ObservableObject {
+    static let shared = CoverFlowMenuState()
+    @Published private(set) var wideCoverFlowEnabled: Bool
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        let settings = SettingsManager.shared
+        wideCoverFlowEnabled = settings.wideCoverFlowEnabled
+        cancellable = settings.$wideCoverFlowEnabled
+            .removeDuplicates()
+            .sink { [weak self] in self?.wideCoverFlowEnabled = $0 }
+    }
+}
+
+private struct CoverFlowToggleCommands: Commands {
+    @ObservedObject private var state = CoverFlowMenuState.shared
+
+    var body: some Commands {
+        CommandGroup(after: .toolbar) {
+            Button(state.wideCoverFlowEnabled ? String(localized: "切换为一般样式") : String(localized: "切换为封面流")) {
+                NotificationCenter.default.post(name: .toggleCoverFlow, object: nil)
+            }
+            .keyboardShortcut("\\", modifiers: .command)
+        }
+    }
+}
+
+@MainActor
+private final class PlaybackMenuState: ObservableObject {
+    struct Snapshot: Equatable {
+        var hasCurrentTrack: Bool
+        var isPlaying: Bool
+        var isCurrentTrackLiked: Bool
+    }
+
+    static let shared = PlaybackMenuState()
+    @Published private(set) var snapshot: Snapshot
+    private var cancellables: Set<AnyCancellable> = []
+
+    private var currentTrackID: Int?
+    private var isPlayingValue: Bool
+
+    private init() {
+        let player = PlayerService.shared
+        currentTrackID = player.currentTrack?.id
+        isPlayingValue = player.isPlaying
+        snapshot = Snapshot(
+            hasCurrentTrack: currentTrackID != nil,
+            isPlaying: isPlayingValue,
+            isCurrentTrackLiked: currentTrackID.map { AccountStore.shared.isLiked($0) } ?? false
+        )
+        player.$currentTrack
+            .map { $0?.id }
+            .removeDuplicates()
+            .sink { [weak self] trackID in
+                guard let self else { return }
+                self.currentTrackID = trackID
+                self.sync()
+            }
+            .store(in: &cancellables)
+        player.$isPlaying
+            .removeDuplicates()
+            .sink { [weak self] playing in
+                guard let self else { return }
+                self.isPlayingValue = playing
+                self.sync()
+            }
+            .store(in: &cancellables)
+        AccountStore.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.sync() }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func sync() {
+        let next = Snapshot(
+            hasCurrentTrack: currentTrackID != nil,
+            isPlaying: isPlayingValue,
+            isCurrentTrackLiked: currentTrackID.map { AccountStore.shared.isLiked($0) } ?? false
+        )
+        if next != snapshot { snapshot = next }
+    }
+}
+
+private struct PlaybackCommands: Commands {
+    @ObservedObject private var state = PlaybackMenuState.shared
+    @ObservedObject private var shortcuts = ShortcutManager.shared
+
+    var body: some Commands {
+        CommandMenu("播放") {
+            Button(state.snapshot.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
+                PlayerService.shared.togglePlayPause()
+            }
+            .disabled(!state.snapshot.hasCurrentTrack)
+
+            Button("下一首") { PlayerService.shared.next() }
+                .keyboardShortcut(shortcuts.shortcut(for: .nextTrack, isGlobal: false).keyboardShortcut)
+            Button("上一首") { PlayerService.shared.previous() }
+                .keyboardShortcut(shortcuts.shortcut(for: .previousTrack, isGlobal: false).keyboardShortcut)
+
+            Divider()
+
+            // One shortcut for the whole queue-order cycle, like the button
+            // it mirrors: ⇧⌘S walks 列表 → 随机 → AutoMix → 列表, and the
+            // third stop is simply absent where it could do nothing.
+            Button("播放顺序") { PlayerService.shared.cycleQueueOrder() }
+                .keyboardShortcut(shortcuts.shortcut(for: .cycleQueueOrder, isGlobal: false).keyboardShortcut)
+            Button("循环模式") { PlayerService.shared.cycleRepeatMode() }
+                .keyboardShortcut(shortcuts.shortcut(for: .cycleRepeatMode, isGlobal: false).keyboardShortcut)
+
+            Divider()
+
+            SleepTimerMenu(player: PlayerService.shared)
+
+            Divider()
+
+            Button(state.snapshot.isCurrentTrackLiked ? String(localized: "取消喜欢") : String(localized: "喜欢")) {
+                if let track = PlayerService.shared.currentTrack {
+                    Task { await AccountStore.shared.toggleLike(trackID: track.id) }
+                }
+            }
+            .keyboardShortcut(shortcuts.shortcut(for: .toggleLike, isGlobal: false).keyboardShortcut)
+            .disabled(!state.snapshot.hasCurrentTrack)
+
+            Button("歌词") {
+                let player = PlayerService.shared
+                player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
+            }
+            .keyboardShortcut(shortcuts.shortcut(for: .toggleLyrics, isGlobal: false).keyboardShortcut)
+
+            Button("播放队列") {
+                let player = PlayerService.shared
+                player.activePanel = player.activePanel == .queue ? nil : .queue
+            }
+            .keyboardShortcut(shortcuts.shortcut(for: .toggleQueue, isGlobal: false).keyboardShortcut)
+        }
     }
 }
 
@@ -188,10 +298,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        // `hasVisibleWindows` is unreliable here: helper windows such as the
-        // desktop-lyrics overlay make it `true` even when the main window is
-        // gone, so decide based on the main window itself.
-        //
         // `MainWindowConfigurator` keeps the main window alive on close
         // (orders it out rather than destroying the scene), so it is normally
         // still around — just hidden and/or miniaturised, and possibly behind

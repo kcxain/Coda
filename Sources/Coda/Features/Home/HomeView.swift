@@ -203,10 +203,6 @@ final class HomeViewModel: ObservableObject {
         }
     }
 
-    func reload(loggedIn: Bool) async {
-        await load(loggedIn: loggedIn, force: true)
-    }
-
     /// Cache previews and request additional charts only as they become visible.
     func loadToplistTracks(id: Int, force: Bool = false, now: Date = Date()) async {
         if !force {

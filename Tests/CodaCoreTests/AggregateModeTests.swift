@@ -28,8 +28,8 @@ import Testing
 
     @MainActor @Test func savedOrderKeepsEveryPlatformOnce() {
         TestPlatformRegistry.withDefaults {
-            #expect(AggregateMode.normalized(["qq", "bodian", "qq", "unknown"])
-                    == [.qq, .bodian, .netease, .kugou, .qishui])
+            let expected: [MusicProvider] = [.qq, .bodian] + MusicProvider.allCases.filter { $0 != .qq && $0 != .bodian }
+            #expect(AggregateMode.normalized(["qq", "bodian", "qq", "unknown"]) == expected)
             #expect(AggregateMode.normalized([]) == MusicProvider.allCases)
         }
     }

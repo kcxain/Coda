@@ -324,6 +324,14 @@ final class PlayerService: ObservableObject {
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
     private var lyricsResync: Task<Void, Never>?
+    #if os(macOS)
+    private var windowVisibilityObservation: AnyCancellable?
+    #endif
+    private var lastLongAudioCheckpoint = ContinuousClock.now
+    private var lastEndedTrackID: Int?
+    private var lastRemoteProgressReport: (trackID: Int, position: TimeInterval, at: ContinuousClock.Instant)?
+    private var remoteResumeTask: (generation: Int, task: Task<TimeInterval?, Never>)?
+    private var userSoughtGeneration: Int?
     private var streamCache: StreamingAudioCacheWriter?
     private var audioCacheLease: UUID?
     private var engineInstallationID = UUID()
@@ -348,13 +356,21 @@ final class PlayerService: ObservableObject {
     private var reportingBitrate: Int?
     /// Each platform's own playback reporter (NetEase's play history, KuGou's CSCC upload).
     private var reportersByProvider: [MusicProvider: any PlatformPlayReporter] = [:]
-    /// Each served platform's reporter, made once per platform as plugins come.
+    private var cachedReporterProviders: [MusicProvider] = []
+    private var cachedPlatformReporters: [any PlatformPlayReporter] = []
+    /// Each served platform's reporter, cached across ticks until registered providers change.
     private var platformReporters: [any PlatformPlayReporter] {
-        for provider in MusicProvider.allCases where reportersByProvider[provider] == nil {
+        let providers = MusicProvider.allCases
+        if providers == cachedReporterProviders {
+            return cachedPlatformReporters
+        }
+        for provider in providers where reportersByProvider[provider] == nil {
             guard let reporter = (provider.platform as? any PlatformPlaybackReporting)?.makePlayReporter() else { continue }
             reportersByProvider[provider] = reporter
         }
-        return MusicProvider.allCases.compactMap { reportersByProvider[$0] }
+        cachedReporterProviders = providers
+        cachedPlatformReporters = providers.compactMap { reportersByProvider[$0] }
+        return cachedPlatformReporters
     }
     private let cloudHistoryReporter = CloudHistoryReporter()
     private let localHistory = LocalHistoryRecorder()
@@ -442,6 +458,9 @@ final class PlayerService: ObservableObject {
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.saveLongAudioProgress(finished: false, reportRemote: true)
+                LongAudioResumeStore.shared.flush()
+                ListeningLog.shared.flushSynchronously()
                 let position = self.engine.currentPlaybackTime ?? self.progress
                 for reporter in self.platformReporters { reporter.flush(position: position) }
             }
@@ -475,6 +494,29 @@ final class PlayerService: ObservableObject {
                     PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
                         + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
                 }
+            }
+        }
+        #endif
+
+        #if os(macOS)
+        windowVisibilityObservation = MainWindowVisibility.shared.$isVisible
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.syncClockSampling()
+            }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.saveLongAudioProgress(finished: false, reportRemote: true)
+                LongAudioResumeStore.shared.flush()
+                ListeningLog.shared.flushSynchronously()
+                let position = self.engine.currentPlaybackTime ?? self.progress
+                for reporter in self.platformReporters { reporter.flush(position: position) }
             }
         }
         #endif
@@ -705,13 +747,11 @@ final class PlayerService: ObservableObject {
             pause()
             return
         } else if !engine.hasCurrentItem {
-            zzTrace("toggle restart resumeAt=\(progress)")
             // Restored session: re-resolve the source.
             startPlaying(track, resumeAt: progress)
             return
         } else {
             engine.play()
-            zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
         }
@@ -720,6 +760,7 @@ final class PlayerService: ObservableObject {
 
     func pause() {
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
+        saveLongAudioProgress(finished: false, reportRemote: true)
         fmLoadID = nil
         cancelQishuiFeedLoad()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
@@ -789,7 +830,6 @@ final class PlayerService: ObservableObject {
         progress = seconds
         updateLyricsCursor(at: seconds)
         if force || drift > 0.12 {
-            zzTrace("lyricsResync t=\(seconds) drift=\(drift) force=\(force)")
             lyricsCursor.seekRevision &+= 1
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
@@ -798,6 +838,9 @@ final class PlayerService: ObservableObject {
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(progress))s → \(Int(seconds))s")
         guard seconds.isFinite else { return }
+        userSoughtGeneration = resolveGeneration
+        remoteResumeTask?.task.cancel()
+        remoteResumeTask = nil
         scheduleLyricsResync()
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false
@@ -805,8 +848,10 @@ final class PlayerService: ObservableObject {
         localHistory.discontinuity()
         for reporter in platformReporters { reporter.willSeek(position: engine.currentPlaybackTime ?? progress) }
         let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
-        zzTrace("seek target=\(target) item=\(engine.itemID != nil) state=\(engine.state) progress=\(progress)")
         progress = target
+        if let track = currentTrack {
+            LongAudioResumeStore.shared.record(track: track, position: target, duration: max(duration, track.duration))
+        }
         guard let itemID = engine.itemID else {
             updateLyricsCursor(at: target)
             lyricsCursor.seekRevision &+= 1
@@ -1117,7 +1162,6 @@ final class PlayerService: ObservableObject {
         guard let pendingSeek, engine.itemID == pendingSeek.itemID else { return }
         self.pendingSeek = nil
         progress = livePlaybackTime
-        zzTrace("finishSeek progress=\(progress)")
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
@@ -1194,16 +1238,16 @@ final class PlayerService: ObservableObject {
     private var clockSampleInterval: Duration {
         #if os(iOS)
         if UIApplication.shared.applicationState == .background {
-            return .milliseconds(500)
+            return .milliseconds(1000)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
+        return showsLyrics ? .milliseconds(100) : .milliseconds(250)
         #else
-        let showsLyrics = showNowPlaying || activePanel == .lyrics || SettingsManager.shared.showDesktopLyrics
-        if !MainWindowVisibility.shared.isVisible && !SettingsManager.shared.showDesktopLyrics {
-            return .milliseconds(500)
+        if !MainWindowVisibility.shared.isVisible {
+            return .milliseconds(1000)
         }
+        return .milliseconds(200)
         #endif
-        return showsLyrics ? .milliseconds(33) : .milliseconds(200)
     }
 
     private func syncSpectrumSamplingEnabled() {
@@ -1265,6 +1309,13 @@ final class PlayerService: ObservableObject {
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
         if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
+        if isPlaying, engine.state == .playing, !isBuffering,
+           let track = currentTrack,
+           LongAudioResumeStore.isEligible(duration: max(duration, track.duration)),
+           lastLongAudioCheckpoint.duration(to: .now) >= .seconds(30) {
+            lastLongAudioCheckpoint = .now
+            saveLongAudioProgress(for: track, position: seconds, finished: false, reportRemote: true)
+        }
         if lastAutoMixCheck.duration(to: .now) >= .milliseconds(250) {
             lastAutoMixCheck = .now
             prepareAutoMixIfNeeded()
@@ -1527,6 +1578,10 @@ final class PlayerService: ObservableObject {
 
     private func handleItemEnded() {
         PlaybackDiagnostics.note("ended \(currentTrack?.id ?? 0) at=\(Int(progress)) playing=\(isPlaying) app=\(Self.appStateName)")
+        if let ended = currentTrack {
+            lastEndedTrackID = ended.id
+            saveLongAudioProgress(for: ended, position: max(duration, ended.duration), finished: true, reportRemote: true)
+        }
         scrobbleIfNeeded(completed: true)
 
         if sleepTimer.consumeEndOfCurrentTrack() {
@@ -1555,8 +1610,20 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
+        if let previous = currentTrack, lastEndedTrackID != previous.id {
+            saveLongAudioProgress(for: previous, finished: false, reportRemote: true)
+        }
+        lastEndedTrackID = nil
+
+        var effectiveResumeAt = resumeAt
+        var resumedLocally = false
+        if effectiveResumeAt <= 0, let saved = LongAudioResumeStore.shared.position(for: track) {
+            effectiveResumeAt = saved
+            resumedLocally = true
+        }
+
         PlaybackDiagnostics.note("play \(PlaybackDiagnostics.name(track)) platform=\(track.provider.rawValue) "
-            + "auto=\(pendingAutoAdvance) resumeAt=\(Int(resumeAt)) local=\(localLease != nil)")
+            + "auto=\(pendingAutoAdvance) resumeAt=\(Int(effectiveResumeAt)) local=\(localLease != nil)")
         fmLoadID = nil
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false
@@ -1568,12 +1635,15 @@ final class PlayerService: ObservableObject {
         currentWasAdvanced = pendingAutoAdvance
         pendingAutoAdvance = false
         scrobbleIfNeeded(completed: false)
+        remoteResumeTask?.task.cancel()
+        remoteResumeTask = nil
         clearEngine()
         releaseCurrentPlaybackResources()
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
-        progress = resumeAt
+        progress = effectiveResumeAt
         duration = track.duration
+        lastLongAudioCheckpoint = .now
         reportingBitrate = nil
         servedQishuiQualityOption = nil
         servedQuality = nil
@@ -1595,10 +1665,21 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
+        if userSoughtGeneration == generation { userSoughtGeneration = nil }
         if advancingAfterFailure {
             advancingAfterFailure = false
         } else {
             consecutiveFailures = 0
+        }
+
+        if resumedLocally {
+            ToastCenter.shared.show("已从 \(LongAudioResumeStore.formatTimestamp(effectiveResumeAt)) 继续播放")
+        } else if effectiveResumeAt <= 0, LongAudioResumeStore.isEligible(duration: track.duration) {
+            let trackID = track.id
+            let task = Task<TimeInterval?, Never> {
+                await Self.fetchRemoteResumePosition(for: trackID, timeout: .milliseconds(600))
+            }
+            remoteResumeTask = (generation, task)
         }
 
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
@@ -1610,7 +1691,7 @@ final class PlayerService: ObservableObject {
                 if trackResolution?.generation == generation { trackResolution = nil }
             }
             guard generation == resolveGeneration else { return }
-            await resolveAndLoad(track, generation: generation, localLease: localLease, resumeAt: resumeAt)
+            await resolveAndLoad(track, generation: generation, localLease: localLease, resumeAt: effectiveResumeAt)
         }
         trackResolution = (generation, resolution)
         Task {
@@ -1985,8 +2066,37 @@ final class PlayerService: ObservableObject {
             NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
         }
         let length = durationMS.map { TimeInterval($0) / 1000 } ?? duration
-        let initialPosition = max(0, length > 0.1 ? min(resumeAt, length - 0.1) : resumeAt)
-        zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
+        var resolvedResumeAt = resumeAt
+        var deferredRemoteResume: Task<TimeInterval?, Never>?
+        if resolvedResumeAt <= 0,
+           let pendingRemote = remoteResumeTask,
+           pendingRemote.generation == generation,
+           userSoughtGeneration != generation {
+            remoteResumeTask = nil
+            if remoteURL != nil {
+                // Stream resolution already ran concurrently with the 600 ms remote probe;
+                // collect the result now so initial open seeks once via sidx/Range.
+                if let remotePos = await pendingRemote.task.value,
+                   generation == resolveGeneration,
+                   installationID == engineInstallationID,
+                   userSoughtGeneration != generation,
+                   LongAudioResumeStore.isValidResumePosition(remotePos, duration: max(length, track.duration)) {
+                    resolvedResumeAt = remotePos
+                    progress = remotePos
+                    LongAudioResumeStore.shared.record(track: track, position: remotePos, duration: max(length, track.duration))
+                    let timestamp = LongAudioResumeStore.formatTimestamp(remotePos)
+                    let message = track.provider == .bilibili
+                        ? "已同步 B站 进度至 \(timestamp)"
+                        : "已从 \(timestamp) 继续播放"
+                    ToastCenter.shared.show(message)
+                }
+            } else {
+                // Local/cached copy starts immediately; apply remote sync once ready if still near 0s.
+                deferredRemoteResume = pendingRemote.task
+            }
+        }
+        guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
+        let initialPosition = max(0, length > 0.1 ? min(resolvedResumeAt, length - 0.1) : resolvedResumeAt)
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
         let loadStart = Date()
@@ -1994,7 +2104,8 @@ final class PlayerService: ObservableObject {
             + "source=\(sourceID?.rawValue ?? "official") quality=\(servedQuality ?? "?") at=\(Int(initialPosition))")
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
                                        autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
-                                       startTimeout: asset.url.isFileURL ? nil : StreamAttempts.noDataTimeout)
+                                       startTimeout: asset.url.isFileURL ? nil : StreamAttempts.noDataTimeout,
+                                       qualityHint: servedQuality)
         PlaybackDiagnostics.note("load \(track.id) \(loaded ? "playing" : "failed") in \(String(format: "%.1f", Date().timeIntervalSince(loadStart)))s"
             + (engine.error.map { " error=\(PlaybackFailure.describe($0))" } ?? ""))
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
@@ -2008,7 +2119,28 @@ final class PlayerService: ObservableObject {
             updateLyricsCursor(at: progress)
             lyricsCursor.seekRevision &+= 1
             if isPlaying { scrobbleStartIfNeeded() }
-            zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
+            if let deferredRemoteResume {
+                Task { @MainActor [weak self] in
+                    guard let remotePos = await deferredRemoteResume.value,
+                          let self,
+                          self.resolveGeneration == generation,
+                          self.engineInstallationID == installationID,
+                          self.currentTrack?.id == track.id,
+                          self.userSoughtGeneration != generation,
+                          self.pendingSeek == nil,
+                          self.livePlaybackTime < LongAudioResumeStore.minimumSavedPosition,
+                          LongAudioResumeStore.isValidResumePosition(remotePos, duration: max(self.duration, track.duration)) else {
+                        return
+                    }
+                    LongAudioResumeStore.shared.record(track: track, position: remotePos, duration: max(self.duration, track.duration))
+                    self.seek(to: remotePos)
+                    let timestamp = LongAudioResumeStore.formatTimestamp(remotePos)
+                    let message = track.provider == .bilibili
+                        ? "已同步 B站 进度至 \(timestamp)"
+                        : "已从 \(timestamp) 继续播放"
+                    ToastCenter.shared.show(message)
+                }
+            }
         }
         return loaded ? .loaded : .failed
     }
@@ -2141,13 +2273,21 @@ final class PlayerService: ObservableObject {
         releaseCurrentPlaybackResources()
         let connectivity = error.map(ConnectivityFailure.matches) ?? false
 
+        let staleHTTP = Self.isStaleStreamHTTPStatus(error)
         guard itemRetryGeneration != generation else {
             if connectivity, usesOfflineQueue {
                 handleConnectivityItemFailure(track: track, generation: generation)
                 return
             }
-            openAnotherSource(track, generation: generation, reason: error, requiresActivePlayback: false,
-                              resumeAt: progress > 1 ? progress : 0)
+            let resumeAt = progress > 1 ? progress : 0
+            Task {
+                if staleHTTP {
+                    await MusicLibrary.invalidateCachedStream(for: track.id)
+                }
+                guard generation == self.resolveGeneration else { return }
+                self.openAnotherSource(track, generation: generation, reason: error, requiresActivePlayback: false,
+                                       resumeAt: resumeAt)
+            }
             return
         }
         itemRetryGeneration = generation
@@ -2161,13 +2301,39 @@ final class PlayerService: ObservableObject {
         }
         AudioSpectrum.shared.beginPreparing()
         let resumeAt = progress > 1 ? progress : 0
-        zzTrace("itemFailure resumeAt=\(resumeAt) error=\(String(describing: error))")
         Task {
+            if staleHTTP {
+                await MusicLibrary.invalidateCachedStream(for: track.id)
+            }
+            guard generation == self.resolveGeneration else { return }
             if let twin {
                 _ = await loadResolvedURL(track, url: twin, durationMS: durationMS, generation: generation, resumeAt: resumeAt)
             } else {
                 await resolveAndLoad(track, generation: generation, skipsLocalCopies: remoteURL == nil, resumeAt: resumeAt)
             }
+        }
+    }
+
+    private static func isStaleStreamHTTPStatus(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        if case let AudioPlayerError.networkError(netError) = error {
+            return isStaleNetworkError(netError)
+        }
+        if let netError = error as? NetworkError {
+            return isStaleNetworkError(netError)
+        }
+        return false
+    }
+
+    private static func isStaleNetworkError(_ error: NetworkError) -> Bool {
+        switch error {
+        case .badStatus(let code):
+            return code == 403 || code == 404 || code == 410
+        case .failure(let inner):
+            if let nested = inner as? NetworkError { return isStaleNetworkError(nested) }
+            return false
+        default:
+            return false
         }
     }
 
@@ -2481,7 +2647,8 @@ final class PlayerService: ObservableObject {
             source: PlaybackSource(
                 url: remote, format: remote.pathExtension.isEmpty ? nil : remote.pathExtension,
                 bufferDuration: !remote.isFileURL && [.lossless, .hires, .jyeffect, .sky, .jymaster].contains(quality)
-                    ? 16 : 8),
+                    ? 16 : 8,
+                qualityHint: served),
             isLocal: remote.isFileURL,
             servedQuality: served,
             durationMS: external == nil ? data?.time : nil,
@@ -2539,6 +2706,9 @@ final class PlayerService: ObservableObject {
         }
         PlaybackDiagnostics.note("automix handoff \(context.outgoingTrackID)->\(track.id) "
             + "source=\(incoming.externalSourceID?.rawValue ?? "official") local=\(incoming.isLocal)")
+        if let outgoing = currentTrack {
+            saveLongAudioProgress(for: outgoing, position: max(duration, outgoing.duration), finished: true, reportRemote: true)
+        }
         scrobbleIfNeeded(completed: true)
 
         releaseOutgoingResources()
@@ -2990,25 +3160,91 @@ final class PlayerService: ObservableObject {
         for reporter in platformReporters { reporter.skipCurrent() }
     }
 
-    func checkpointPlayback() { samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
+    func checkpointPlayback() {
+        saveLongAudioProgress(finished: false, reportRemote: false)
+        samplePlaybackReporting()
+        localHistory.checkpoint()
+        persistState()
+    }
 
     func finishPlaybackReporting() async {
         pause()
+        LongAudioResumeStore.shared.flush()
+        await ListeningLog.shared.waitForPendingWrites()
+        await BestOfferMemory.shared.flush()
         for reporter in platformReporters { reporter.flush(position: engine.currentPlaybackTime ?? progress) }
         for reporter in platformReporters { await reporter.waitForPendingSubmissions(timeout: 3) }
     }
 
     func suspendForAccountChange() {
+        saveLongAudioProgress(finished: false, reportRemote: true)
+        LongAudioResumeStore.shared.flush()
+        remoteResumeTask?.task.cancel()
+        remoteResumeTask = nil
         cloudHistoryReporter.finish()
         localHistory.finish()
         resolveGeneration += 1
         trackResolution?.task.cancel()
         trackResolution = nil
         cancelQishuiPrefetch()
+        queuePrefetcher.cancel()
         for reporter in platformReporters { reporter.skipCurrent() }
         pause()
         clearEngine()
         releaseCurrentPlaybackResources()
+    }
+
+    // MARK: - Long-Audio Resume
+
+    private func saveLongAudioProgress(for track: Track? = nil,
+                                       position overridePosition: TimeInterval? = nil,
+                                       finished: Bool,
+                                       reportRemote: Bool) {
+        guard let track = track ?? currentTrack else { return }
+        let dur = max(duration, track.duration)
+        guard LongAudioResumeStore.isEligible(duration: dur) else { return }
+        let pos = finished ? dur : (overridePosition ?? engine.currentPlaybackTime ?? progress)
+        if finished {
+            LongAudioResumeStore.shared.clear(track: track)
+        } else {
+            LongAudioResumeStore.shared.record(track: track, position: pos, duration: dur)
+        }
+        guard reportRemote else { return }
+        if finished {
+            lastRemoteProgressReport = (track.id, dur, .now)
+            let trackID = track.id
+            Task {
+                await MusicLibrary.reportPlaybackProgress(trackID: trackID, position: dur, duration: dur, finished: true)
+            }
+            return
+        }
+        guard pos >= LongAudioResumeStore.minimumSavedPosition else { return }
+        if let last = lastRemoteProgressReport,
+           last.trackID == track.id,
+           last.at.duration(to: .now) < .seconds(10),
+           abs(pos - last.position) < 5 {
+            return
+        }
+        lastRemoteProgressReport = (track.id, pos, .now)
+        let trackID = track.id
+        Task {
+            await MusicLibrary.reportPlaybackProgress(trackID: trackID, position: pos, duration: dur, finished: false)
+        }
+    }
+
+    private static func fetchRemoteResumePosition(for trackID: Int, timeout: Duration) async -> TimeInterval? {
+        await withTaskGroup(of: TimeInterval?.self) { group in
+            group.addTask {
+                await MusicLibrary.remoteResumePosition(for: trackID)
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 
     func resetForMusicAccountChange() {
@@ -3080,10 +3316,6 @@ final class PlayerService: ObservableObject {
         return support.appendingPathComponent("player-state.json")
     }
 }
-
-import os
-private let zzLog = Logger(subsystem: "wow.caicai.coda.zz", category: "seek")
-func zzTrace(_ m: String) { zzLog.notice("ZZ \(m, privacy: .public)") }
 
 #if os(iOS)
 /// Holds the app awake in the background while playback is wanted but no

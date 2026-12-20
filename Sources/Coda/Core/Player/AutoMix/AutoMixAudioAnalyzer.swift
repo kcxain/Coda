@@ -222,25 +222,22 @@ nonisolated enum AutoMixAnalysisError: LocalizedError {
 }
 
 actor AutoMixAudioAnalyzer {
-    private enum Region: Hashable {
-        case head
-        case tail(durationMilliseconds: Int)
-        case window(startMilliseconds: Int)
+    private enum BoundaryRole: Hashable {
+        case intro
+        case outro
     }
 
-    private struct CacheKey: Hashable {
+    private struct BoundaryCacheKey: Hashable {
         let songID: Int
-        let region: Region
+        let role: BoundaryRole
     }
 
-    private static let maximumCachedFullTracks = 24
-    private static let maximumCachedSegments = 64
+    private static let boundarySpan: TimeInterval = 64
+    private static let maximumCachedBoundaryTracks = 24
     private static let idleReleaseDelay: Duration = .seconds(60)
 
-    private var cachedAnalyses: [CacheKey: AutoMixTrackAnalysis] = [:]
-    private var cachedAnalysisOrder: [CacheKey] = []
-    private var cachedFullTrackAnalyses: [Int: AutoMixTrackAnalysis] = [:]
-    private var cachedFullTrackOrder: [Int] = []
+    private var cachedBoundaryAnalyses: [BoundaryCacheKey: AutoMixTrackAnalysis] = [:]
+    private var cachedBoundaryOrder: [BoundaryCacheKey] = []
     private var stagedSourceURLs: [Int: URL] = [:]
     private var stagedSourceOrder: [Int] = []
     private var model: MLModel?
@@ -305,22 +302,27 @@ actor AutoMixAudioAnalyzer {
         incoming: AutoMixAnalysisRequest
     ) async throws -> AutoMixPairAnalysis {
         async let outgoingAnalysis =
-            analyzeFullTrack(outgoing)
+            analyzeBoundary(outgoing, role: .outro)
         async let incomingAnalysis =
-            analyzeFullTrack(incoming)
+            analyzeBoundary(incoming, role: .intro)
         return AutoMixPairAnalysis(
             outgoing: try await outgoingAnalysis,
             incoming: try await incomingAnalysis
         )
     }
 
-    func analyzeFullTrack(
-        _ request: AutoMixAnalysisRequest
+    /// Analyzes only the outro (`[max(0, duration - 64), duration]`) for outgoing
+    /// tracks or intro (`[0, min(64, duration)]`) for incoming tracks instead of
+    /// decoding every 32-second window of the full song.
+    private func analyzeBoundary(
+        _ request: AutoMixAnalysisRequest,
+        role: BoundaryRole
     ) async throws -> AutoMixTrackAnalysis {
         let duration = max(request.duration, 0)
-        if let cached = cachedFullTrackAnalyses[request.songID] {
-            cachedFullTrackOrder.removeAll { $0 == request.songID }
-            cachedFullTrackOrder.append(request.songID)
+        let cacheKey = BoundaryCacheKey(songID: request.songID, role: role)
+        if let cached = cachedBoundaryAnalyses[cacheKey] {
+            cachedBoundaryOrder.removeAll { $0 == cacheKey }
+            cachedBoundaryOrder.append(cacheKey)
             return cached
         }
 
@@ -332,72 +334,55 @@ actor AutoMixAudioAnalyzer {
             if activeAnalyses == 0 { scheduleIdleRelease() }
         }
 
-        if !request.source.url.isFileURL {
-            _ = try await stagedSourceURL(
-                for: request
-            )
-            try Task.checkCancellation()
+        let rangeStart: TimeInterval
+        let rangeEnd: TimeInterval
+        switch role {
+        case .intro:
+            rangeStart = 0
+            rangeEnd = min(Self.boundarySpan, max(duration, 0.1))
+        case .outro:
+            rangeEnd = max(duration, 0.1)
+            rangeStart = max(0, rangeEnd - Self.boundarySpan)
         }
 
-        let windowDuration =
-            BeatNetFeatureExtractor.windowDuration
-        let segmentCount = max(
-            Int(
-                ceil(
-                    max(duration, 0.1)
-                        / windowDuration
-                )
-            ),
-            1
-        )
+        let windowDuration = BeatNetFeatureExtractor.windowDuration
+        let span = max(rangeEnd - rangeStart, 0.1)
+        let segmentCount = max(Int(ceil(span / windowDuration)), 1)
         var segments: [AutoMixTrackAnalysis] = []
         segments.reserveCapacity(segmentCount)
 
         for segmentIndex in 0..<segmentCount {
             try Task.checkCancellation()
-            let startTime =
-                Double(segmentIndex)
-                    * windowDuration
-            let region: Region =
-                segmentIndex == 0
-                ? .head
-                : .window(
-                    startMilliseconds: Int(
-                        (startTime * 1_000)
-                            .rounded()
-                    )
-                )
+            let startTime = rangeStart + Double(segmentIndex) * windowDuration
+            let segmentDuration = min(windowDuration, max(rangeEnd - startTime, 0.1))
             segments.append(
-                try await analyze(
+                try await analyzeWindow(
                     request,
-                    region: region
+                    startTime: startTime,
+                    duration: segmentDuration
                 )
             )
         }
 
-        let analysis = mergeFullTrackSegments(
+        let analysis = mergeSegments(
             segments,
-            duration: duration
+            regionStart: rangeStart,
+            regionEnd: rangeEnd
         )
-        cachedFullTrackAnalyses[request.songID] = analysis
-        cachedFullTrackOrder.removeAll { $0 == request.songID }
-        cachedFullTrackOrder.append(request.songID)
-        while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
-            let evicted = cachedFullTrackOrder.removeFirst()
-            cachedFullTrackAnalyses.removeValue(forKey: evicted)
+        cachedBoundaryAnalyses[cacheKey] = analysis
+        cachedBoundaryOrder.removeAll { $0 == cacheKey }
+        cachedBoundaryOrder.append(cacheKey)
+        while cachedBoundaryOrder.count > Self.maximumCachedBoundaryTracks {
+            let evicted = cachedBoundaryOrder.removeFirst()
+            cachedBoundaryAnalyses.removeValue(forKey: evicted)
         }
-        // Per-segment results are already folded into the full-track analysis.
-        cachedAnalyses = cachedAnalyses.filter { $0.key.songID != request.songID }
-        cachedAnalysisOrder.removeAll { $0.songID == request.songID }
         return analysis
     }
 
     func clearCache() {
         if activeAnalyses == 0 { releaseRuntimeResources() }
-        cachedAnalyses.removeAll()
-        cachedAnalysisOrder.removeAll()
-        cachedFullTrackAnalyses.removeAll()
-        cachedFullTrackOrder.removeAll()
+        cachedBoundaryAnalyses.removeAll()
+        cachedBoundaryOrder.removeAll()
         stagedSourceURLs.removeAll()
         stagedSourceOrder.removeAll()
         try? FileManager.default.removeItem(
@@ -409,45 +394,20 @@ actor AutoMixAudioAnalyzer {
         )
     }
 
-    private func analyze(
+    private func analyzeWindow(
         _ request: AutoMixAnalysisRequest,
-        region: Region
+        startTime: TimeInterval,
+        duration: TimeInterval
     ) async throws -> AutoMixTrackAnalysis {
-        let cacheKey = CacheKey(
-            songID: request.songID,
-            region: region
-        )
-        if let cached = cachedAnalyses[cacheKey] {
-            return cached
-        }
-
-        let regionStart: TimeInterval
-        switch region {
-        case .head:
-            regionStart = 0
-        case .tail:
-            regionStart = max(
-                request.duration
-                    - BeatNetFeatureExtractor.windowDuration,
-                0
-            )
-        case .window(let startMilliseconds):
-            regionStart =
-                TimeInterval(startMilliseconds)
-                    / 1_000
-        }
         let samples = try await decodeSamples(
             for: request,
-            startTime: regionStart,
-            duration: min(
-                BeatNetFeatureExtractor.windowDuration,
-                max(request.duration - regionStart, 0)
-            )
+            startTime: startTime,
+            duration: duration
         )
         try Task.checkCancellation()
         let features = try loadFeatureExtractor().extract(from: samples)
         let activations = try predict(features.values)
-        let analysis = BeatNetTemporalDecoder.decode(
+        return BeatNetTemporalDecoder.decode(
             activations: activations,
             energy: features.normalizedEnergy,
             loudnessDecibels:
@@ -469,28 +429,21 @@ actor AutoMixAudioAnalyzer {
                     ? 1
                     : 0,
             analyzedSegmentCount: 1,
-            regionStart: regionStart
+            regionStart: startTime
         )
-        cachedAnalyses[cacheKey] = analysis
-        cachedAnalysisOrder.removeAll { $0 == cacheKey }
-        cachedAnalysisOrder.append(cacheKey)
-        while cachedAnalysisOrder.count > Self.maximumCachedSegments {
-            let evicted = cachedAnalysisOrder.removeFirst()
-            cachedAnalyses.removeValue(forKey: evicted)
-        }
-        return analysis
     }
 
-    private func mergeFullTrackSegments(
+    private func mergeSegments(
         _ segments: [AutoMixTrackAnalysis],
-        duration: TimeInterval
+        regionStart: TimeInterval,
+        regionEnd: TimeInterval
     ) -> AutoMixTrackAnalysis {
         let framesPerSecond = 50.0
+        let span = max(regionEnd - regionStart, 0.02)
         let frameCount = max(
             Int(
                 ceil(
-                    max(duration, 0.02)
-                        * framesPerSecond
+                    span * framesPerSecond
                 )
             ),
             1
@@ -519,7 +472,7 @@ actor AutoMixAudioAnalyzer {
         for segment in segments {
             let startFrame = Int(
                 (
-                    segment.regionStart
+                    (segment.regionStart - regionStart)
                         * framesPerSecond
                 ).rounded()
             )
@@ -567,7 +520,7 @@ actor AutoMixAudioAnalyzer {
                 segment.regionStart
                     + BeatNetFeatureExtractor
                         .windowDuration,
-                duration
+                regionEnd
             )
             beats.append(
                 contentsOf:
@@ -613,7 +566,7 @@ actor AutoMixAudioAnalyzer {
                 : segments.first?.confidence ?? 0,
             beats: beats.sorted(),
             downbeats: downbeats.sorted(),
-            regionStart: 0,
+            regionStart: regionStart,
             normalizedEnergy: energy,
             loudnessDecibels:
                 loudnessDecibels,
@@ -812,18 +765,35 @@ actor AutoMixAudioAnalyzer {
         }
     }
 
+    private func localReusableURL(for request: AutoMixAnalysisRequest) async -> URL? {
+        if request.source.url.isFileURL,
+           FileManager.default.fileExists(atPath: request.source.url.path) {
+            return request.source.url
+        }
+        if let stagedURL = stagedSourceURLs[request.songID],
+           FileManager.default.fileExists(atPath: stagedURL.path) {
+            return stagedURL
+        }
+        if let cached = try? await AudioCache.shared.storedEntry(for: request.songID),
+           FileManager.default.fileExists(atPath: cached.fileURL.path) {
+            return cached.fileURL
+        }
+        if let copy = try? await OfflineStore.shared.playableCopies(
+            accountScope: DownloadManager.scope, trackID: request.songID
+        ).first, FileManager.default.fileExists(atPath: copy.url.path) {
+            return copy.url
+        }
+        return nil
+    }
+
     private func decodeSamples(
         for request: AutoMixAnalysisRequest,
         startTime: TimeInterval,
         duration: TimeInterval
     ) async throws -> [Float] {
-        if let stagedURL =
-            stagedSourceURLs[request.songID],
-           FileManager.default.fileExists(
-               atPath: stagedURL.path
-           ) {
+        if let localURL = await localReusableURL(for: request) {
             return try await decodeSamples(
-                from: stagedURL,
+                from: localURL,
                 startTime: startTime,
                 duration: duration
             )
@@ -867,9 +837,13 @@ actor AutoMixAudioAnalyzer {
         let temporaryURL: URL
         let response: URLResponse
         do {
+            var urlRequest = URLRequest(url: request.source.url)
+            for (field, value) in EncryptedAudio.downloadHeaders(for: request.source.url) {
+                urlRequest.setValue(value, forHTTPHeaderField: field)
+            }
             (temporaryURL, response) =
                 try await URLSession.shared.download(
-                    from: request.source.url
+                    for: urlRequest
                 )
         } catch let error as URLError
             where error.code == .cancelled {
@@ -951,7 +925,15 @@ actor AutoMixAudioAnalyzer {
         startTime: TimeInterval,
         duration: TimeInterval
     ) async throws -> [Float] {
-        let asset = AVURLAsset(url: url)
+        let asset: AVURLAsset
+        if !url.isFileURL {
+            let headers = EncryptedAudio.downloadHeaders(for: url)
+            asset = headers.isEmpty
+                ? AVURLAsset(url: url)
+                : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: url)
+        }
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
         )

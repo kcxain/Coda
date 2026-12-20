@@ -9,9 +9,11 @@ import CoreAudio
 var maxFramesPerSlice: AVAudioFrameCount = 8192
 
 final class AudioRendererContext {
-    let waiting = Atomic<Bool>(false)
-
     let lock = UnfairLock()
+
+    /// Protected exclusively by `lock` so checking buffer space / player state
+    /// and arming a wait on `packetsSemaphore` are atomic with render/stop wakeups.
+    private var isWaitingForBuffer = false
 
     let bufferContext: BufferContext
 
@@ -25,6 +27,32 @@ final class AudioRendererContext {
     let inputFrameCapacity: AVAudioFrameCount = maxFramesPerSlice * 4
 
     let packetsSemaphore = DispatchSemaphore(value: 0)
+
+    /// Must be called while holding `lock`.
+    @inline(__always)
+    func markWaitingLocked() {
+        isWaitingForBuffer = true
+    }
+
+    /// Must be called while holding `lock`. Returns `true` at most once per armed wait.
+    @inline(__always)
+    func takeWaitingSignalLocked(when condition: Bool = true) -> Bool {
+        guard condition, isWaitingForBuffer else { return false }
+        isWaitingForBuffer = false
+        return true
+    }
+
+    /// Signals `packetsSemaphore` at most once if the decoder is currently parked.
+    func signalIfWaiting() {
+        let shouldSignal: Bool = lock.withLock {
+            guard isWaitingForBuffer else { return false }
+            isWaitingForBuffer = false
+            return true
+        }
+        if shouldSignal {
+            packetsSemaphore.signal()
+        }
+    }
 
     let framesRequiredToStartPlaying: Double
     let framesRequiredAfterRebuffering: Double

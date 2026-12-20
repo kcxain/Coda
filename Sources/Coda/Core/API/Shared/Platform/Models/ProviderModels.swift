@@ -19,18 +19,6 @@ enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     var displayName: String {
         AudioQuality(rawValue: rawValue)?.displayName ?? rawValue
     }
-
-    /// Tiers above Hi-Res that only some platforms serve.
-    var isExtended: Bool { self == .sky || self == .jymaster }
-
-    /// 网易云 songURL 的 level 参数
-    var level: String { rawValue }
-
-    /// 当前官方播放音质（默认 Hi-Res；不可用时由各平台接口自行降级）。
-    static var current: ProviderAudioQuality {
-        let raw = Self.exhigh.rawValue
-        return ProviderAudioQuality(rawValue: raw) ?? .hires
-    }
 }
 
 /// 歌曲来源：发出它的平台。
@@ -101,36 +89,6 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         }
         self.init(id: id, name: name, artists: artists, album: album, coverURL: coverURL, duration: duration,
                   reference: reference, fee: fee)
-    }
-
-    init?(json: [String: Any]) {
-        guard let id = json["id"] as? Int else { return nil }
-        self.id = id
-        name = json["name"] as? String ?? ""
-        let artistsArray = json["artists"] as? [[String: Any]] ?? (json["ar"] as? [[String: Any]]) ?? []
-        artists = artistsArray.compactMap { $0["name"] as? String }.joined(separator: " / ")
-        if let albumDict = json["album"] as? [String: Any] {
-            album = albumDict["name"] as? String ?? ""
-            let pic = albumDict["picUrl"] as? String ?? (albumDict["blurPicUrl"] as? String ?? "")
-            coverURL = pic.isEmpty ? nil : URL(string: pic)
-        } else if let al = json["al"] as? [String: Any] {
-            album = al["name"] as? String ?? ""
-            let pic = al["picUrl"] as? String ?? ""
-            coverURL = pic.isEmpty ? nil : URL(string: pic)
-        } else {
-            album = ""
-            coverURL = nil
-        }
-        let ms = json["duration"] as? Int ?? (json["dt"] as? Int) ?? 0
-        duration = Double(ms) / 1000.0
-        reference = .netease
-        fee = json["fee"] as? Int ?? 0
-    }
-
-    /// The same song with another cover.
-    func with(coverURL: URL?) -> ProviderSong {
-        ProviderSong(id: id, name: name, artists: artists, album: album, coverURL: coverURL, duration: duration,
-                     reference: reference, fee: fee)
     }
 
     // The flat keys older versions read and write.
@@ -265,30 +223,6 @@ struct ProviderPlaylist: Identifiable, Hashable, Codable, Sendable {
         self.reference = .init(source: source)
     }
 
-    init?(json: [String: Any]) {
-        guard let id = json["id"] as? Int else { return nil }
-        self.id = id
-        name = json["name"] as? String ?? ""
-        trackCount = json["trackCount"] as? Int ?? 0
-        let pic = json["coverImgUrl"] as? String ?? json["picUrl"] as? String ?? ""
-        coverURL = pic.isEmpty ? nil : URL(string: pic)
-        creatorName = (json["creator"] as? [String: Any])?["nickname"] as? String ?? ""
-        specialType = json["specialType"] as? Int ?? 0
-        reference = .netease
-    }
-
-    init?(personalizedJSON json: [String: Any]) {
-        guard let id = json["id"] as? Int else { return nil }
-        self.id = id
-        name = json["name"] as? String ?? ""
-        trackCount = 0
-        let pic = json["picUrl"] as? String ?? ""
-        coverURL = pic.isEmpty ? nil : URL(string: pic)
-        creatorName = ""
-        specialType = json["specialType"] as? Int ?? 0
-        reference = .netease
-    }
-
     // The flat keys older versions read and write.
     private enum CodingKeys: String, CodingKey {
         case qqDirectoryID, isQQRadio, qishui, bodian, kugouGlobalCollectionID, kugouCreateUserID, kugouCreateListID,
@@ -360,23 +294,6 @@ struct ProviderPlaylist: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-/// QQ 峰尖榜总览项
-struct QQTopInfo: Identifiable, Hashable {
-    let id: Int
-    let name: String
-    let subTitle: String
-    let topSongNames: [String]
-    let coverURL: URL?
-}
-
-/// 酷狗官方排行榜总览项
-struct KugouTopInfo: Identifiable, Hashable {
-    let id: Int
-    let name: String
-    let updateFrequency: String
-    let coverURL: URL?
-}
-
 // MARK: - 歌曲评论
 
 struct ProviderSongComment: Identifiable, Hashable {
@@ -397,25 +314,6 @@ struct ProviderSongComment: Identifiable, Hashable {
         self.likedCount = likedCount
         self.isHot = isHot
     }
-
-    init?(json: [String: Any], isHot: Bool = false) {
-        guard let id = json["commentId"] as? Int else { return nil }
-        self.id = id
-        content = json["content"] as? String ?? ""
-        let user = json["user"] as? [String: Any]
-        nickname = user?["nickname"] as? String ?? ""
-        let avatar = user?["avatarUrl"] as? String ?? ""
-        avatarURL = avatar.isEmpty ? nil : URL(string: avatar)
-        let ms = json["time"] as? Int ?? 0
-        time = Date(timeIntervalSince1970: Double(ms) / 1000.0)
-        likedCount = json["likedCount"] as? Int ?? 0
-        self.isHot = isHot
-    }
-}
-
-struct QQMusicCatalogOption: Identifiable, Hashable {
-    let id: Int
-    let name: String
 }
 
 struct QQMusicRecommendationMode: Identifiable, Hashable {

@@ -7,21 +7,14 @@ struct ScenePreservingScrollView<Content: View>: View {
     var showsIndicators = true
     var isPrimaryContent = true
     @ViewBuilder var content: () -> Content
-    @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @Environment(\.mainColumnGeometry) private var mainColumnGeometry
     #if os(macOS)
-    private var allowsChromeOverflow: Bool {
-        !compactWindowLayout && (mainColumnGeometry?.layout.leadingInset ?? 0) > 0
-    }
-
-    /// Cards grow by 2% under the pointer. A cover flattened by `drawingGroup`
-    /// is only rasterized inside the scroll view's bounds, even with clipping
-    /// disabled, so a shelf exactly as tall as its cards cut the grown cover
-    /// flat at the top and bottom. Room inside, cancelled outside, keeps the
-    /// layout; it stays within the gap between a shelf and its header.
+    /// Cards grow by 2% under the pointer. Room inside, cancelled outside,
+    /// keeps the layout while preventing horizontal scroll clips on hover.
     private var verticalClearance: CGFloat { axes == .horizontal ? 8 : 0 }
     #endif
     #if os(iOS)
+    @Environment(\.compactWindowLayout) private var compactWindowLayout
+    @Environment(\.mainColumnGeometry) private var mainColumnGeometry
     @StateObject private var position: SceneScrollPosition
     @Environment(\.sceneScrollStore) private var scrollStore
     @Environment(\.sceneScrollPage) private var scrollPage
@@ -54,27 +47,17 @@ struct ScenePreservingScrollView<Content: View>: View {
     }
 
     private var verticalClearance: CGFloat { fingerTouchClearance }
-    #endif
 
     /// Leading edge of this scroll view's laid-out frame, in window space.
     @State private var layoutMinX: CGFloat?
 
-    /// A shelf that starts at the main column's edge scrolls on under the
-    /// floating sidebar. Unclipped drawing alone is not enough: a lazy stack
-    /// keeps only the columns inside the scroll view's own bounds, so one or
-    /// two columns past the column edge the cards under the sidebar vanish.
-    /// Extend the bounds to the window's leading edge and pad the content by
-    /// the same amount: the layout, the content offset and every visible
-    /// position stay as they were. Shelves inset from the column edge (side
-    /// columns, nested panels) keep their frame and never reach over
-    /// siblings. The sidebar is drawn above the whole page and still takes
-    /// every touch on itself.
     private var leadingChromeOverflow: CGFloat {
         guard axes == .horizontal, allowsChromeOverflow,
               let inset = mainColumnGeometry?.layout.leadingInset, inset > 0,
               let minX = layoutMinX, abs(minX - inset) < 1 else { return 0 }
         return inset
     }
+    #endif
 
     init(_ axes: Axis.Set = .vertical, showsIndicators: Bool = true, isPrimaryContent: Bool = true,
          file: StaticString = #fileID, line: UInt = #line,
@@ -89,14 +72,19 @@ struct ScenePreservingScrollView<Content: View>: View {
     }
 
     var body: some View {
+        #if os(macOS)
         ScrollView(axes, showsIndicators: showsIndicators) {
             content()
-                #if os(iOS)
+                .padding(.vertical, verticalClearance)
+        }
+        .padding(.vertical, -verticalClearance)
+        #else
+        ScrollView(axes, showsIndicators: showsIndicators) {
+            content()
                 .background(SceneScrollProbe(position: position,
                     store: axes.contains(.vertical) ? scrollStore : nil, page: scrollPage,
                     isPrimaryContent: isPrimaryContent && axes == .vertical,
                     allowsChromeOverflow: allowsChromeOverflow))
-                #endif
                 .padding(.vertical, verticalClearance)
                 .padding(.leading, leadingChromeOverflow)
         }
@@ -104,14 +92,12 @@ struct ScenePreservingScrollView<Content: View>: View {
         .padding(.leading, -leadingChromeOverflow)
         // Measured outside the negative padding: only attach when chrome overflow is active.
         .modifier(ChromeOverflowMinXReader(enabled: axes == .horizontal && allowsChromeOverflow, layoutMinX: $layoutMinX))
-        #if os(iOS)
         .modifier(IPadScrollOverflow(enabled: allowsChromeOverflow))
-        #elseif os(macOS)
-        .modifier(DesktopScrollOverflow(enabled: allowsChromeOverflow))
         #endif
     }
 }
 
+#if os(iOS)
 private struct ChromeOverflowMinXReader: ViewModifier {
     let enabled: Bool
     @Binding var layoutMinX: CGFloat?
@@ -128,24 +114,6 @@ private struct ChromeOverflowMinXReader: ViewModifier {
     }
 }
 
-#if os(macOS)
-/// Both shelves and their enclosing vertical viewport must allow overflow;
-/// MainWindow clips the resulting canvas at the actual window edges.
-private struct DesktopScrollOverflow: ViewModifier {
-    let enabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.scrollClipDisabled()
-        } else {
-            content
-        }
-    }
-}
-#endif
-
-#if os(iOS)
 private struct IPadScrollOverflow: ViewModifier {
     let enabled: Bool
 

@@ -134,9 +134,19 @@ final class ProviderCredentialDefaults {
     private let credentialLock = NSRecursiveLock()
     private var cachedCredentials: [String: Data] = [:]
     private var attemptedReads: Set<String> = []
+    /// Unit-test runners carry no app bundle identifier and must never read or
+    /// mutate the user's real macOS Keychain (nor block on Keychain ACL dialogs).
+    private static let isRunningTests: Bool = {
+        guard Bundle.main.bundleIdentifier == nil else { return false }
+        let name = ProcessInfo.processInfo.processName.lowercased()
+        if name.contains("testing") || name.contains("xctest") { return true }
+        return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }()
+
     func data(forKey key: String) -> Data? {
         credentialLock.lock()
         defer { credentialLock.unlock() }
+        if Self.isRunningTests { return cachedCredentials[key] }
         if attemptedReads.contains(key) { return cachedCredentials[key] }
         var q = query
         q[kSecAttrAccount as String] = key
@@ -163,6 +173,12 @@ final class ProviderCredentialDefaults {
         else if let text = value as? String { data = Data(text.utf8) }
         else { data = try? JSONSerialization.data(withJSONObject: value) }
         guard let data else { return false }
+        if Self.isRunningTests {
+            lastError = nil
+            attemptedReads.insert(key)
+            cachedCredentials[key] = data
+            return true
+        }
         // Launch re-saves sessions and accounts that did not change; a keychain
         // write is a blocking round trip to securityd on the main thread.
         if attemptedReads.contains(key), cachedCredentials[key] == data {
@@ -188,6 +204,12 @@ final class ProviderCredentialDefaults {
     func removeObject(forKey key: String) {
         credentialLock.lock()
         defer { credentialLock.unlock() }
+        if Self.isRunningTests {
+            lastError = nil
+            attemptedReads.insert(key)
+            cachedCredentials[key] = nil
+            return
+        }
         var q = query; q[kSecAttrAccount as String] = key
         let status = SecItemDelete(q as CFDictionary)
         lastError = status == errSecSuccess || status == errSecItemNotFound ? nil : status

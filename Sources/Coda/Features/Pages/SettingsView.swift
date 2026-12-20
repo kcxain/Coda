@@ -3,7 +3,7 @@ import SwiftUI
 /// A second-level settings page. Pushed as `Destination.settings(_:)` on every
 /// platform: the main column's stack on Mac and iPad, the sheet's own on iPhone.
 enum SettingsPage: Hashable {
-    /// Theme and device behavior on iOS; theme and desktop lyrics on Mac.
+    /// Theme and device behavior on iOS; theme on Mac.
     case general
     #if os(macOS)
     case shortcuts
@@ -187,14 +187,6 @@ private struct GeneralSettingsPage: View {
         SettingsPageForm {
             Section("外观") {
                 themePicker
-            }
-            Section {
-                Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
-                if settings.showDesktopLyrics {
-                    Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
-                }
-            } footer: {
-                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置")
             }
         }
         .settingsPageTitle("外观")

@@ -28,7 +28,4 @@ public protocol AudioPlayerDelegate: AnyObject {
 
     /// Tells the delegate when cancel occurs, usually due to a stop or play (new source)
     func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId])
-
-    /// Tells the delegate when a metadata read occurred from the stream.
-    func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String])
 }

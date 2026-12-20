@@ -10,7 +10,7 @@ import os
 /// overwrite the new track's levels.
 @MainActor
 final class AudioSpectrum {
-    static let shared = AudioSpectrum(samplingGate: sharedSamplingGate)
+    static let shared = AudioSpectrum(samplingGate: sharedSamplingGate, isSharedInstance: true)
 
     /// Number of frequency bands behind the track-list bars. Read from the audio
     /// thread too, so it stays outside the actor's isolation.
@@ -37,7 +37,41 @@ final class AudioSpectrum {
         initialState: SamplingState(consumers: 0, environmentVisible: true, playbackActive: false, manualOverride: nil)
     )
 
+    /// Observers notified on `@MainActor` when `sharedSamplingGate.isEnabled` flips,
+    /// allowing `AudioPlaybackDeck` to install/remove its mixer tap on demand so
+    /// zero PCM copies run when no visualizer is observing.
+    private nonisolated static let sharedObservers = OSAllocatedUnfairLock<[UUID: @MainActor @Sendable (Bool) -> Void]>(
+        initialState: [:]
+    )
+
+    nonisolated static func addSharedSamplingObserver(id: UUID = UUID(), _ observer: @escaping @MainActor @Sendable (Bool) -> Void) -> UUID {
+        sharedObservers.withLock { $0[id] = observer }
+        return id
+    }
+
+    nonisolated static func removeSharedSamplingObserver(_ id: UUID) {
+        sharedObservers.withLock { _ = $0.removeValue(forKey: id) }
+    }
+
+    private nonisolated static func notifySharedSamplingObservers() {
+        let observers = sharedObservers.withLock { Array($0.values) }
+        guard !observers.isEmpty else { return }
+        if Thread.isMainThread {
+            let enabled = sharedSamplingGate.withLock { $0.isEnabled }
+            MainActor.assumeIsolated {
+                for observer in observers { observer(enabled) }
+            }
+        } else {
+            Task { @MainActor in
+                let enabled = sharedSamplingGate.withLock { $0.isEnabled }
+                let latestObservers = sharedObservers.withLock { Array($0.values) }
+                for observer in latestObservers { observer(enabled) }
+            }
+        }
+    }
+
     private nonisolated let samplingGate: OSAllocatedUnfairLock<SamplingState>
+    private nonisolated let isSharedInstance: Bool
 
     /// Replaced for each new item rather than cleared.
     ///
@@ -54,11 +88,12 @@ final class AudioSpectrum {
         let gate = OSAllocatedUnfairLock(
             initialState: SamplingState(consumers: 1, environmentVisible: true, playbackActive: true, manualOverride: nil)
         )
-        self.init(samplingGate: gate)
+        self.init(samplingGate: gate, isSharedInstance: false)
     }
 
-    private init(samplingGate: OSAllocatedUnfairLock<SamplingState>) {
+    private init(samplingGate: OSAllocatedUnfairLock<SamplingState>, isSharedInstance: Bool) {
         self.samplingGate = samplingGate
+        self.isSharedInstance = isSharedInstance
         self.store = SpectrumStore(samplingGate: samplingGate)
     }
 
@@ -111,7 +146,11 @@ final class AudioSpectrum {
     nonisolated static var isSamplingEnabled: Bool {
         get { sharedSamplingGate.withLock { $0.isEnabled } }
         set {
-            sharedSamplingGate.withLock { $0.manualOverride = newValue }
+            let changed: Bool = sharedSamplingGate.withLock { state in
+                let wasEnabled = state.isEnabled
+                state.manualOverride = newValue
+                return wasEnabled != state.isEnabled
+            }
             if !newValue {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated { shared.clearLiveFlagIfDisabled() }
@@ -119,41 +158,62 @@ final class AudioSpectrum {
                     Task { @MainActor in shared.clearLiveFlagIfDisabled() }
                 }
             }
+            if changed { notifySharedSamplingObservers() }
         }
     }
 
     func setSamplingContext(visible: Bool, playing: Bool) {
-        let enabled = samplingGate.withLock { state -> Bool in
+        let (enabled, changed): (Bool, Bool) = samplingGate.withLock { state in
+            let wasEnabled = state.isEnabled
             state.environmentVisible = visible
             state.playbackActive = playing
-            return state.isEnabled
+            let nowEnabled = state.isEnabled
+            return (nowEnabled, wasEnabled != nowEnabled)
         }
         if !enabled { store.clearLiveFlag() }
+        if changed, isSharedInstance {
+            Self.notifySharedSamplingObservers()
+        }
     }
 
     nonisolated func beginConsuming() {
-        samplingGate.withLock { $0.consumers += 1 }
+        let changed: Bool = samplingGate.withLock { state in
+            let wasEnabled = state.isEnabled
+            state.consumers += 1
+            return wasEnabled != state.isEnabled
+        }
+        if changed, isSharedInstance {
+            Self.notifySharedSamplingObservers()
+        }
     }
 
     nonisolated func endConsuming() {
-        let disabled = samplingGate.withLock { state -> Bool in
+        let (disabled, changed): (Bool, Bool) = samplingGate.withLock { state in
+            let wasEnabled = state.isEnabled
             state.consumers = max(0, state.consumers - 1)
-            return !state.isEnabled
+            let nowEnabled = state.isEnabled
+            return (!nowEnabled, wasEnabled != nowEnabled)
         }
         if disabled { clearLiveFlagIfDisabled() }
+        if changed, isSharedInstance {
+            Self.notifySharedSamplingObservers()
+        }
     }
 
     /// Safe to call from `nonisolated deinit` without touching `@MainActor` `shared`.
     nonisolated static func endSharedConsuming() {
-        let disabled = sharedSamplingGate.withLock { state -> Bool in
+        let (disabled, changed): (Bool, Bool) = sharedSamplingGate.withLock { state in
+            let wasEnabled = state.isEnabled
             state.consumers = max(0, state.consumers - 1)
-            return !state.isEnabled
+            let nowEnabled = state.isEnabled
+            return (!nowEnabled, wasEnabled != nowEnabled)
         }
         if disabled {
             Task { @MainActor in
                 if !sharedSamplingGate.withLock({ $0.isEnabled }) { shared.store.clearLiveFlag() }
             }
         }
+        if changed { notifySharedSamplingObservers() }
     }
 
     private nonisolated func clearLiveFlagIfDisabled() {

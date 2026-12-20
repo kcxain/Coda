@@ -139,8 +139,19 @@ open class AudioPlayer {
     /// Keeps track of the player's state before being paused.
     private var stateBeforePaused: InternalState = .initial
 
+    private enum OutputUnitState {
+        case loading
+        case ready(AVAudioUnit)
+        case failed
+    }
+
     /// The underlying `AVAudioEngine` object
     private let audioEngine: AVAudioEngine
+    /// Synchronizes asynchronous `AVAudioUnit.instantiate` completion with
+    /// hardware start/pause/stop calls so early playback never races startup.
+    private let outputUnitLock = UnfairLock()
+    private var outputUnitState: OutputUnitState = .loading
+    private var pendingStartResetBuffers: Bool?
     /// An `AVAudioUnit` object that represents the audio player
     private(set) var player = AVAudioUnit()
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
@@ -209,6 +220,9 @@ open class AudioPlayer {
         // A quick track change can release this player right after a pass on
         // `sourceQueue` restarted its output. Stop every render path before
         // freeing the buffers the render callback reads.
+        playerContext.setInternalState(to: .disposed)
+        rendererContext.signalIfWaiting()
+        frameFilterProcessor.removeAll()
         audioEngine.stop()
         if let unit = outputUnit {
             unit.stopHardware()
@@ -220,13 +234,21 @@ open class AudioPlayer {
         playerContext.audioReadingEntry?.delegate = nil
         playerContext.audioReadingEntry?.close()
         playerContext.audioPlayingEntry?.close()
+        fileStreamProcessor.disposeAudioConverter()
         fileStreamProcessor.closeFileStreamIfNeeded()
         clearQueue()
         rendererContext.clean()
     }
 
-    /// The output unit, or nil while it failed to instantiate.
-    private var outputUnit: AUAudioUnit? { player.auAudioUnit as AUAudioUnit? }
+    /// The output unit once asynchronous instantiation has completed, or nil.
+    private var outputUnit: AUAudioUnit? {
+        outputUnitLock.withLock {
+            if case let .ready(unit) = outputUnitState {
+                return unit.auAudioUnit as AUAudioUnit?
+            }
+            return nil
+        }
+    }
 
     // MARK: Public
 
@@ -270,7 +292,6 @@ open class AudioPlayer {
     private func play(audioEntry: AudioEntry) {
         audioEntry.delegate = self
 
-        checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
             clearQueue()
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
@@ -281,6 +302,7 @@ open class AudioPlayer {
                 self.raiseUnexpected(error: .audioSystemError(.engineFailure))
             }
         }
+        checkRenderWaitingAndNotifyIfNeeded()
 
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
@@ -289,7 +311,6 @@ open class AudioPlayer {
     }
 
     public func playNextInQueue() {
-        checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
@@ -300,6 +321,7 @@ open class AudioPlayer {
                 self.raiseUnexpected(error: .audioSystemError(.engineFailure))
             }
         }
+        checkRenderWaitingAndNotifyIfNeeded()
 
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
@@ -565,10 +587,28 @@ open class AudioPlayer {
             guard let self = self else { return }
             switch result {
             case let .success(unit):
-                self.player = unit
                 self.playerRenderProcessor.attachCallback(on: unit, audioFormat: self.outputAudioFormat)
+                let pendingReset: Bool? = self.outputUnitLock.withLock {
+                    self.player = unit
+                    self.outputUnitState = .ready(unit)
+                    let reset = self.pendingStartResetBuffers
+                    self.pendingStartResetBuffers = nil
+                    return reset
+                }
+                if let pendingReset {
+                    self.serializationQueue.async { [weak self] in
+                        guard let self else { return }
+                        let state = self.playerContext.internalState
+                        guard state != .stopped, state != .paused, state != .disposed, state != .error else { return }
+                        self.startPlayer(resetBuffers: pendingReset)
+                    }
+                }
             case let .failure(error):
-                assertionFailure("couldn't create player unit: \(error)")
+                self.outputUnitLock.withLock {
+                    self.outputUnitState = .failed
+                    self.pendingStartResetBuffers = nil
+                }
+                StreamingLogger.error("couldn't create player unit: %@", category: .generic, args: error.localizedDescription)
                 self.raiseUnexpected(error: .audioSystemError(.playerNotFound))
             }
         }
@@ -657,6 +697,7 @@ open class AudioPlayer {
 
     /// Pauses the audio engine and stops the player's hardware
     private func pauseEngine() {
+        outputUnitLock.withLock { pendingStartResetBuffers = nil }
         guard isEngineRunning else { return }
         audioEngine.reset()
         audioEngine.pause()
@@ -668,6 +709,7 @@ open class AudioPlayer {
     ///
     /// - parameter reason: A value of `AudioPlayerStopReason` indicating the reason the engine stopped.
     private func stopEngine(reason: AudioPlayerStopReason) {
+        outputUnitLock.withLock { pendingStartResetBuffers = nil }
         audioEngine.stop()
         outputUnit?.stopHardware()
         rendererContext.resetBuffers()
@@ -682,8 +724,34 @@ open class AudioPlayer {
     private func startPlayer(resetBuffers: Bool) {
         // `stop()` may have landed while this pass was queued on `sourceQueue`;
         // restarting the hardware then would keep a released player rendering.
-        guard playerContext.internalState != .stopped else { return }
-        guard let unit = outputUnit else {
+        guard playerContext.internalState != .stopped,
+              playerContext.internalState != .disposed else { return }
+        let resolvedUnit: AUAudioUnit?
+        let isStillLoading: Bool
+        (resolvedUnit, isStillLoading) = outputUnitLock.withLock {
+            switch outputUnitState {
+            case .loading:
+                pendingStartResetBuffers = (pendingStartResetBuffers ?? false) || resetBuffers
+                return (nil, true)
+            case let .ready(unit):
+                pendingStartResetBuffers = nil
+                return (unit.auAudioUnit as AUAudioUnit?, false)
+            case .failed:
+                return (nil, false)
+            }
+        }
+        if isStillLoading {
+            // Prepare the manual-render engine now; hardware will start as soon as
+            // `AVAudioUnit.instantiate` finishes on its callback.
+            do {
+                try startEngineIfNeeded()
+            } catch {
+                stopEngine(reason: .error)
+                raiseUnexpected(error: .audioSystemError(.playerStartError))
+            }
+            return
+        }
+        guard let unit = resolvedUnit else {
             raiseUnexpected(error: .audioSystemError(.playerNotFound))
             return
         }
@@ -893,9 +961,7 @@ open class AudioPlayer {
 
     /// Signals the packet process
     private func checkRenderWaitingAndNotifyIfNeeded() {
-        if rendererContext.waiting.value {
-            rendererContext.packetsSemaphore.signal()
-        }
+        rendererContext.signalIfWaiting()
     }
 
     private func raiseUnexpected(error: AudioPlayerError) {
@@ -1007,13 +1073,6 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
             self.processSource()
-        }
-    }
-
-    public func metadataReceived(data: [String: String]) {
-        asyncOnMain { [weak self] in
-            guard let self = self else { return }
-            self.delegate?.audioPlayerDidReadMetadata(player: self, metadata: data)
         }
     }
 }

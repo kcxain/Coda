@@ -68,6 +68,23 @@ private enum SkeletonLayoutUITestGate {
 }
 #endif
 
+/// Exposes only `DownloadManager.shared.network` so detail pages do not rebuild
+/// on unrelated download job or progress changes.
+@MainActor
+final class DownloadNetworkObserver: ObservableObject {
+    static let shared = DownloadNetworkObserver()
+    @Published private(set) var network: DownloadNetworkState
+    private var cancellable: AnyCancellable?
+
+    private init() {
+        let downloads = DownloadManager.shared
+        network = downloads.network
+        cancellable = downloads.$network.removeDuplicates().sink { [weak self] in
+            self?.network = $0
+        }
+    }
+}
+
 /// Exposes only the refresh-relevant slices (`DownloadManager.network`,
 /// `AccountStore.offlineScope`, and on macOS `MainWindowVisibility.isVisible`)
 /// so every page using `panelRefresh` does not re-evaluate when unrelated
@@ -107,11 +124,14 @@ private final class PanelRefreshObserver: ObservableObject {
     }
 }
 
-/// Runs only while the page is mounted and active. Every resource decides its
-/// own expiry; foreground/network transitions merely ask it to check freshness.
+/// Runs only while the page is mounted, active, and in the visible tab. Every
+/// resource decides its own expiry; foreground/network/tab transitions merely
+/// ask it to check freshness.
 private struct PanelRefreshModifier: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @Environment(\.tabVisibility) private var tabVisibility
     @ObservedObject private var observer = PanelRefreshObserver.shared
+    @State private var isTabVisible = true
     @State private var revision = 0
     @State private var inflight = Inflight()
     let key: String
@@ -134,9 +154,9 @@ private struct PanelRefreshModifier: ViewModifier {
 
     private var isActive: Bool {
         #if os(macOS)
-        phase == .active && observer.isVisible
+        phase == .active && observer.isVisible && isTabVisible
         #else
-        phase == .active
+        phase == .active && isTabVisible
         #endif
     }
 
@@ -144,9 +164,17 @@ private struct PanelRefreshModifier: ViewModifier {
         "\(key):\(observer.offlineScope ?? "pending"):\(isActive):\(observer.network.connected):\(revision)"
     }
 
+    private var tabVisibilityPublisher: AnyPublisher<Bool, Never> {
+        tabVisibility?.isVisible.eraseToAnyPublisher() ?? Empty<Bool, Never>().eraseToAnyPublisher()
+    }
+
     func body(content: Content) -> some View {
         content
             .refreshable { await action(true) }
+            .onAppear { isTabVisible = tabVisibility?.isVisible.value ?? true }
+            .onReceive(tabVisibilityPublisher) { visible in
+                if isTabVisible != visible { isTabVisible = visible }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
             .task(id: context) {
                 guard isActive else { return }

@@ -30,9 +30,15 @@ protocol NetStatusProvider {
 
     func start(connectionChange: @escaping (NetConnectionType) -> Void)
     func stop()
+    func addObserver(_ connectionChange: @escaping (NetConnectionType) -> Void) -> UUID
+    func removeObserver(_ id: UUID)
 }
 
 final class NetStatusService: NetStatusProvider {
+    /// Process-wide path monitor shared across all streaming sources so track
+    /// changes do not spin up a fresh `NWPathMonitor` and dispatch queue per song.
+    static let shared = NetStatusService(network: NWPathMonitor())
+
     var isConnected: Bool {
         network.currentPath.status == .satisfied
     }
@@ -42,8 +48,11 @@ final class NetStatusService: NetStatusProvider {
     }
 
     private let network: NWPathMonitor
-
     private let monitorQueue: DispatchQueue
+    private let lock = UnfairLock()
+    private var observers: [UUID: (NetConnectionType) -> Void] = [:]
+    private var legacyObserverID: UUID?
+    private var started = false
 
     init(network: NWPathMonitor) {
         self.network = network
@@ -54,23 +63,63 @@ final class NetStatusService: NetStatusProvider {
         network.cancel()
     }
 
-    /// Starts the monitoring of connection changes
-    ///
-    /// - parameter connectionChange: A callback block to listen to changes of the network type, this skips duplicates.
-    /// - Note:  The callback will be executed on the main thread.
-    func start(connectionChange: @escaping (NetConnectionType) -> Void) {
-        network.pathUpdateHandler = { path in
-            let connectionType = path.toNetConnectionType()
-            connectionChange(connectionType)
+    func addObserver(_ connectionChange: @escaping (NetConnectionType) -> Void) -> UUID {
+        let id = UUID()
+        let shouldStart: Bool = lock.withLock {
+            observers[id] = connectionChange
+            guard !started else { return false }
+            started = true
+            return true
         }
-        startIfNeeded()
+        if shouldStart {
+            startMonitor()
+        }
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        lock.withLock {
+            observers.removeValue(forKey: id)
+        }
+    }
+
+    /// Starts monitoring connection changes for a single standalone caller.
+    func start(connectionChange: @escaping (NetConnectionType) -> Void) {
+        let previousID = lock.withLock { legacyObserverID }
+        if let previousID { removeObserver(previousID) }
+        let id = addObserver(connectionChange)
+        lock.withLock { legacyObserverID = id }
     }
 
     func stop() {
+        // Never tear down the shared process-wide monitor; standalone instances
+        // (such as tests) still cancel their private monitor.
+        guard self !== Self.shared else {
+            if let id = lock.withLock(body: { () -> UUID? in
+                let old = legacyObserverID
+                legacyObserverID = nil
+                return old
+            }) {
+                removeObserver(id)
+            }
+            return
+        }
+        lock.withLock {
+            observers.removeAll()
+            legacyObserverID = nil
+        }
         network.cancel()
     }
 
-    func startIfNeeded() {
+    private func startMonitor() {
+        network.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let connectionType = path.toNetConnectionType()
+            let callbacks = self.lock.withLock { Array(self.observers.values) }
+            for callback in callbacks {
+                callback(connectionType)
+            }
+        }
         guard network.queue == nil else { return }
         network.start(queue: monitorQueue)
     }

@@ -29,30 +29,10 @@ private struct MacInteractiveCardStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? pressScale : (isHovering ? hoverScale : 1.0))
-            .modifier(MacCardHoverShadow(enabled: showShadow, active: isHovering))
-            .animation(AppAnimation.spring, value: configuration.isPressed)
-            .animation(AppAnimation.spring, value: isHovering)
+            .brightness(showShadow && isHovering && !configuration.isPressed ? 0.03 : 0)
+            .animation(AppAnimation.quick, value: configuration.isPressed)
+            .animation(AppAnimation.quick, value: isHovering)
             .scrollAwareHover { isHovering = $0 }
-    }
-}
-
-/// Omits the shadow modifier completely for cards that render their own static shadow.
-private struct MacCardHoverShadow: ViewModifier {
-    let enabled: Bool
-    let active: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.shadow(
-                color: active ? .black.opacity(0.15) : .clear,
-                radius: active ? 12 : 0,
-                x: 0,
-                y: active ? 4 : 0
-            )
-        } else {
-            content
-        }
     }
 }
 #endif
@@ -102,17 +82,24 @@ struct RowHighlightPressFeedback: PressFeedback {
 
 /// Inside a scroll view a quick tap never publishes `isPressed` (the scroll
 /// view delays touches, then begins and ends them in one update), so the tap
-/// itself plays a short pulse. Held presses still track the finger.
+/// itself plays a short pulse on iOS. On macOS, presses act immediately with
+/// native mouse-down feedback and zero async pulse tasks.
 struct PulsePressButton<Feedback: PressFeedback>: View {
     let configuration: PrimitiveButtonStyleConfiguration
     var actionDelay: Duration = .zero
     let feedback: Feedback
 
+    #if !os(macOS)
     @State private var pulsing = false
     @State private var pulseTask: Task<Void, Never>?
     @State private var actionPending = false
+    #endif
 
     var body: some View {
+        #if os(macOS)
+        Button(role: configuration.role, action: configuration.trigger) { configuration.label }
+            .buttonStyle(PulsePressReader(feedback: feedback, pulsing: false))
+        #else
         Button(role: configuration.role, action: tap) { configuration.label }
             .buttonStyle(PulsePressReader(feedback: feedback, pulsing: pulsing))
             .onDisappear {
@@ -121,8 +108,10 @@ struct PulsePressButton<Feedback: PressFeedback>: View {
                 pulsing = false
                 actionPending = false
             }
+        #endif
     }
 
+    #if !os(macOS)
     private func tap() {
         // A second tap during the short open delay must not open twice.
         guard !actionPending else { return }
@@ -148,6 +137,7 @@ struct PulsePressButton<Feedback: PressFeedback>: View {
             pulsing = false
         }
     }
+    #endif
 }
 
 private struct PulsePressReader<Feedback: PressFeedback>: ButtonStyle {
@@ -203,38 +193,6 @@ struct RowPressStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         PulsePressButton(configuration: configuration, actionDelay: PulsePress.openDelay,
                          feedback: RowHighlightPressFeedback(cornerRadius: cornerRadius))
-    }
-}
-
-/// List rows with a hover background highlight.
-struct InteractiveRowStyle: ButtonStyle {
-    var cornerRadius: CGFloat = Theme.Radius.standard
-    var hoverColor: Color = .primary.opacity(0.06)
-
-    #if os(macOS)
-    @State private var isHovering = false
-    #endif
-
-    func makeBody(configuration: Configuration) -> some View {
-        #if os(macOS)
-        configuration.label
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(isHovering || configuration.isPressed ? hoverColor : .clear)
-            )
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(AppAnimation.quick, value: configuration.isPressed)
-            .animation(AppAnimation.quick, value: isHovering)
-            .scrollAwareHover { isHovering = $0 }
-        #else
-        configuration.label
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(configuration.isPressed ? hoverColor : .clear)
-            )
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(AppAnimation.quick, value: configuration.isPressed)
-        #endif
     }
 }
 
@@ -295,9 +253,6 @@ struct ChipButtonStyle: ButtonStyle {
 
 extension PrimitiveButtonStyle where Self == InteractiveCardStyle {
     static var interactiveCard: InteractiveCardStyle { InteractiveCardStyle() }
-}
-
-extension ButtonStyle where Self == InteractiveRowStyle {
 }
 
 extension PrimitiveButtonStyle where Self == CardPressStyle {

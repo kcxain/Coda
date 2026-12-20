@@ -307,12 +307,10 @@ extension QQMusicPlatform: PlatformSongCatalog {
     func registerReferences(of song: ProviderSong) {
         guard case .qq(let ref) = song.reference else { return }
         let store = PlatformCatalogStore.shared
-        var changed = false
         for artist in ref.artists ?? [] where !artist.id.isEmpty {
             let key = PlatformCatalogStore.identifier(provider: .qq, kind: "artist", value: artist.id)
             if store.catalog.artists[key] == nil {
                 store.catalog.artists[key] = artist
-                changed = true
             }
         }
         if let albumMID = ref.albumMID, !albumMID.isEmpty {
@@ -325,10 +323,8 @@ extension QQMusicPlatform: PlatformSongCatalog {
                     coverURL: song.coverURL ?? QQMusicHelpers.photoURL(mid: albumMID),
                     source: .qq
                 )
-                changed = true
             }
         }
-        if changed { store.persist() }
     }
 
     func credits(of song: ProviderSong, names: (artists: [ArtistRef], album: AlbumRef)) -> (artists: [ArtistRef], album: AlbumRef) {
@@ -358,6 +354,17 @@ extension QQMusicPlatform: PlatformSongCatalog {
     }
 }
 
+// MARK: - PlatformStreamInvalidation
+
+extension QQMusicPlatform: PlatformStreamInvalidation {
+    func invalidateCachedStream(for trackID: Int) async {
+        let song = (try? PlatformCatalogStore.shared.song(trackID)) ?? PlatformCatalogStore.shared.catalog.songs[trackID]
+        guard let song, song.source == .qq,
+              let mid = song.qq?.mid, !mid.isEmpty else { return }
+        client.invalidateStream(songmid: mid)
+    }
+}
+
 // MARK: - PlatformPlayback & PlatformAudioQualities
 
 extension QQMusicPlatform: PlatformPlayback, PlatformAudioQualities {
@@ -369,7 +376,12 @@ extension QQMusicPlatform: PlatformPlayback, PlatformAudioQualities {
         let requested = AudioQuality(rawValue: level)
             ?? AudioQuality(rawValue: quality.rawValue)
             ?? .jymaster
-        let resolved = await client.resolvePlayback(songmid: mid, mediaMid: song.qq?.mediaMid, quality: requested)
+        let resolved = await client.resolvePlayback(
+            songmid: mid,
+            mediaMid: song.qq?.mediaMid,
+            quality: requested,
+            knownDuration: song.duration
+        )
         guard let result = resolved.result else {
             if single {
                 let message = resolved.refusal?.message ?? "没有返回播放地址"
@@ -444,12 +456,35 @@ extension QQMusicPlatform: PlatformPlayback, PlatformAudioQualities {
             q == .jyeffect || q == .sky || q == .jymaster
         }
 
-        for cand in QQMusicConstants.offeredTiers {
+        let tiersToProbe = QQMusicConstants.offeredTiers.filter { cand in
             let listed = ratesByTier[cand] != nil
-            if hasRates && !listed { continue }
-            if !hasRates && isPremium(cand) { continue }
+            if hasRates && !listed { return false }
+            if !hasRates && isPremium(cand) { return false }
+            return true
+        }
+        let mediaMid = song.qq?.mediaMid
+        let knownDuration = song.duration
+        let client = self.client
+        let probed = await withTaskGroup(of: (Int, AudioQuality, QQMusicClient.PlaybackResolution).self) { group in
+            for (idx, cand) in tiersToProbe.enumerated() {
+                group.addTask {
+                    let ans = await client.resolvePlayback(
+                        songmid: mid,
+                        mediaMid: mediaMid,
+                        quality: cand,
+                        knownDuration: knownDuration
+                    )
+                    return (idx, cand, ans)
+                }
+            }
+            var results: [(Int, AudioQuality, QQMusicClient.PlaybackResolution)] = []
+            results.reserveCapacity(tiersToProbe.count)
+            for await item in group { results.append(item) }
+            return results.sorted { $0.0 < $1.0 }
+        }
 
-            let ans = await client.resolvePlayback(songmid: mid, mediaMid: song.qq?.mediaMid, quality: cand)
+        for (_, cand, ans) in probed {
+            let listed = ratesByTier[cand] != nil
             let title = fmtTitle(cand, bps: ratesByTier[cand])
             guard let result = ans.result else {
                 refusal = QQPlaybackRefusal.moreTelling(refusal, ans.refusal)
@@ -492,6 +527,15 @@ extension QQMusicPlatform: PlatformPlayback, PlatformAudioQualities {
 // MARK: - PlatformLyrics
 
 extension QQMusicPlatform: PlatformLyrics {
+    private static let bracketTagRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]"#)
+    private static let lrcStampRegex = try! NSRegularExpression(pattern: #"\[\d{1,3}:\d{2}"#)
+    private static let qrcStampRegex = try! NSRegularExpression(pattern: #"\[\d+,\d+\]"#)
+
+    private static func hasMatch(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
     private func fetchPlayLyricInfo(songID: Int, mid: String, requestsQRC: Bool) async throws -> [String: Any] {
         let body: [String: Any] = [
             "comm": ["ct": 11, "cv": "1003006", "uin": 0, "tmeAppID": "qqmusiclight"],
@@ -534,11 +578,12 @@ extension QQMusicPlatform: PlatformLyrics {
         let cleaned = text
             .components(separatedBy: .newlines)
             .filter { line in
-                line.replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+                let ns = line as NSString
+                return bracketTagRegex.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines) != "//"
             }
             .joined(separator: "\n")
-        return cleaned.range(of: #"\[\d{1,3}:\d{2}"#, options: .regularExpression) != nil ? cleaned : nil
+        return hasMatch(lrcStampRegex, in: cleaned) ? cleaned : nil
     }
 
     private static func readableTranslation(_ raw: Any?) -> String? {
@@ -554,67 +599,63 @@ extension QQMusicPlatform: PlatformLyrics {
         guard let mid = song.qq?.mid, !mid.isEmpty else {
             throw QQMusicRPCError.notFound("QQ 音乐歌曲缺少 songmid")
         }
-        let songID = song.id
-        if songID > 0 {
-            for requestsQRC in [true, false] {
-                if let payload = try? await fetchPlayLyricInfo(songID: songID, mid: mid, requestsQRC: requestsQRC),
-                   let text = Self.decodeLyricPayload(payload["lyric"], base64Encoded: true) {
-                    if AlternativeLyricsAPI.isQQInstrumental(text) {
-                        return AlternativeLyricsAPI.instrumentalResponse()
-                    }
-                    let trans = Self.cleanTranslation(Self.decodeLyricPayload(payload["trans"], base64Encoded: true))
-                    let roma = Self.decodeLyricPayload(payload["roma"], base64Encoded: true)
-                    let looksQRC = requestsQRC && (text.contains("<Lyric_1") || text.range(of: #"\[\d+,\d+\]"#, options: .regularExpression) != nil)
-                    if looksQRC {
-                        var fallbackLRC: String?
-                        if let fb = try? await fetchPlayLyricInfo(songID: songID, mid: mid, requestsQRC: false),
-                           let lrcText = Self.decodeLyricPayload(fb["lyric"], base64Encoded: true),
-                           lrcText.range(of: #"\[\d{1,3}:\d{2}"#, options: .regularExpression) != nil {
-                            fallbackLRC = lrcText
-                        }
-                        let yrc = QRCLyricNormalizer.normalize(text)
-                        if !yrc.isEmpty {
-                            let lines = LyricsParser.parseYRC(yrc)
-                            if lines.contains(where: { $0.words?.isEmpty == false }) {
-                                let generatedLRC = lines.map { line in
-                                    let ms = Int((line.time * 1000).rounded())
-                                    return String(format: "[%02d:%02d.%03d]%@", ms / 60000, ms / 1000 % 60, ms % 1000, line.text)
-                                }.joined(separator: "\n")
-                                let yromalrc = roma.flatMap { r -> String? in
-                                    let norm = QRCLyricNormalizer.normalize(r)
-                                    return norm.isEmpty ? nil : norm
-                                }
-                                let plainRoma = roma.flatMap { $0.range(of: #"\[\d{1,3}:\d{2}"#, options: .regularExpression) != nil ? $0 : nil }
-                                return LyricResponse(
-                                    lrc: .init(lyric: fallbackLRC ?? generatedLRC),
-                                    tlyric: trans.map { .init(lyric: $0) },
-                                    romalrc: plainRoma.map { .init(lyric: $0) },
-                                    yrc: .init(lyric: yrc),
-                                    ytlrc: nil,
-                                    yromalrc: yromalrc.map { .init(lyric: $0) },
-                                    lyricUser: nil,
-                                    transUser: nil,
-                                    nolyric: nil,
-                                    uncollected: nil
-                                )
+        let songID = max(0, song.id)
+        var cachedTrans: String?
+
+        // Single GetPlayLyricInfo RPC (works by songMID even when song.id <= 0).
+        // Derives LRC lines directly from YRC without issuing a redundant 2nd serial RPC.
+        if let payload = try? await fetchPlayLyricInfo(songID: songID, mid: mid, requestsQRC: true) {
+            let trans = Self.cleanTranslation(Self.decodeLyricPayload(payload["trans"], base64Encoded: true))
+            cachedTrans = trans
+            if let text = Self.decodeLyricPayload(payload["lyric"], base64Encoded: true) {
+                if AlternativeLyricsAPI.isQQInstrumental(text) {
+                    return AlternativeLyricsAPI.instrumentalResponse()
+                }
+                let roma = Self.decodeLyricPayload(payload["roma"], base64Encoded: true)
+                let looksQRC = text.contains("<Lyric_1") || Self.hasMatch(Self.qrcStampRegex, in: text)
+                if looksQRC {
+                    let yrc = QRCLyricNormalizer.normalize(text)
+                    if !yrc.isEmpty {
+                        let lines = LyricsParser.parseYRC(yrc)
+                        if lines.contains(where: { $0.words?.isEmpty == false }) {
+                            let generatedLRC = lines.map { line in
+                                let ms = Int((line.time * 1000).rounded())
+                                return String(format: "[%02d:%02d.%03d]%@", ms / 60000, ms / 1000 % 60, ms % 1000, line.text)
+                            }.joined(separator: "\n")
+                            let yromalrc = roma.flatMap { r -> String? in
+                                let norm = QRCLyricNormalizer.normalize(r)
+                                return norm.isEmpty ? nil : norm
                             }
+                            let plainRoma = roma.flatMap { Self.hasMatch(Self.lrcStampRegex, in: $0) ? $0 : nil }
+                            return LyricResponse(
+                                lrc: .init(lyric: generatedLRC),
+                                tlyric: trans.map { .init(lyric: $0) },
+                                romalrc: plainRoma.map { .init(lyric: $0) },
+                                yrc: .init(lyric: yrc),
+                                ytlrc: nil,
+                                yromalrc: yromalrc.map { .init(lyric: $0) },
+                                lyricUser: nil,
+                                transUser: nil,
+                                nolyric: nil,
+                                uncollected: nil
+                            )
                         }
                     }
-                    if text.range(of: #"\[\d{1,3}:\d{2}"#, options: .regularExpression) != nil {
-                        let plainRoma = roma.flatMap { $0.range(of: #"\[\d{1,3}:\d{2}"#, options: .regularExpression) != nil ? $0 : nil }
-                        return LyricResponse(
-                            lrc: .init(lyric: text),
-                            tlyric: trans.map { .init(lyric: $0) },
-                            romalrc: plainRoma.map { .init(lyric: $0) },
-                            yrc: nil,
-                            ytlrc: nil,
-                            yromalrc: nil,
-                            lyricUser: nil,
-                            transUser: nil,
-                            nolyric: nil,
-                            uncollected: nil
-                        )
-                    }
+                }
+                if Self.hasMatch(Self.lrcStampRegex, in: text) {
+                    let plainRoma = roma.flatMap { Self.hasMatch(Self.lrcStampRegex, in: $0) ? $0 : nil }
+                    return LyricResponse(
+                        lrc: .init(lyric: text),
+                        tlyric: trans.map { .init(lyric: $0) },
+                        romalrc: plainRoma.map { .init(lyric: $0) },
+                        yrc: nil,
+                        ytlrc: nil,
+                        yromalrc: nil,
+                        lyricUser: nil,
+                        transUser: nil,
+                        nolyric: nil,
+                        uncollected: nil
+                    )
                 }
             }
         }
@@ -625,21 +666,7 @@ extension QQMusicPlatform: PlatformLyrics {
         if AlternativeLyricsAPI.isQQInstrumental(original) {
             return AlternativeLyricsAPI.instrumentalResponse()
         }
-        var trans = Self.readableTranslation(json["trans"])
-        if trans == nil {
-            if let data = try? await client.operation(
-                module: "music.musichallSong.PlayLyricInfo",
-                method: "GetPlayLyricInfo",
-                param: [
-                    "songMID": mid, "songName": "", "singerName": "", "albumName": "",
-                    "interval": 0, "crypt": 0, "ct": 19, "cv": 2111,
-                    "lrc_t": 0, "qrc": 0, "qrc_t": 0, "roma": 0, "roma_t": 0,
-                    "trans": 1, "trans_t": 0, "type": 0,
-                ]
-            ) {
-                trans = Self.readableTranslation(data["trans"])
-            }
-        }
+        let trans = Self.readableTranslation(json["trans"]) ?? cachedTrans
         return LyricResponse(
             lrc: .init(lyric: original),
             tlyric: trans.map { .init(lyric: $0) },
@@ -658,6 +685,36 @@ extension QQMusicPlatform: PlatformLyrics {
 // MARK: - PlatformComments
 
 extension QQMusicPlatform: PlatformComments {
+    private static func mapComments(_ rows: [[String: Any]]) -> [SongComment] {
+        var seen = Set<String>()
+        var out: [SongComment] = []
+        out.reserveCapacity(rows.count)
+        for item in rows {
+            let rootID = QQMusicHelpers.str(item["rootcommentid"])
+            let commentID = QQMusicHelpers.str(item["commentid"])
+            let key = "\(rootID)_\(commentID)"
+            guard key != "_", seen.insert(key).inserted else { continue }
+            let rawContent = QQMusicHelpers.str(item["rootcommentcontent"])
+            let content = QQMusicHelpers.decodeCommentEmoji(rawContent).replacingOccurrences(of: "\\n", with: "\n")
+            guard !content.isEmpty else { continue }
+            var nick = QQMusicHelpers.str(item["nick"])
+            if nick.isEmpty { nick = QQMusicHelpers.str(item["rootcommentnick"]) }
+            if nick.hasPrefix("@") { nick = String(nick.dropFirst()) }
+            let avatarURL = QQMusicHelpers.normalizedImageURL(item["avatarurl"])?.absoluteString ?? ""
+            let t = QQMusicHelpers.double(item["time"]) ?? 0
+            let timeMS = (t > 0 ? t : Date().timeIntervalSince1970) * 1000.0
+            let stableID = Int(commentID) ?? PlatformCatalogStore.identifier(provider: .qq, kind: "comment", value: key)
+            out.append(SongComment(
+                commentId: stableID,
+                user: SongComment.Author(userId: 0, nickname: nick, avatarUrl: avatarURL),
+                content: content,
+                time: timeMS,
+                likedCount: QQMusicHelpers.int(item["praisenum"])
+            ))
+        }
+        return out
+    }
+
     func comments(for song: ProviderSong, sort: SongCommentSort, offset: Int, before: Double, limit: Int) async throws -> SongCommentsPage {
         var songID = song.id
         if songID <= 0, let mid = song.qq?.mid, !mid.isEmpty {
@@ -672,51 +729,56 @@ extension QQMusicPlatform: PlatformComments {
             }
         }
         let pageSize = min(max(limit, 1), 25)
-        let pageNum = max(offset / pageSize, 0)
+        let safeOffset = max(offset, 0)
+        let pageNum = safeOffset / pageSize
+        let start = safeOffset % pageSize
+        let cmd = (sort == .hot && safeOffset > 0) ? "6" : "8"
         let json = try await client.postForm(
             "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?format=json&cid=205360772&reqtype=2",
             body: [
                 "biztype": "1",
                 "topid": String(songID),
                 "LoginUin": "0",
-                "cmd": "8",
+                "cmd": cmd,
                 "pagenum": String(pageNum),
                 "pagesize": String(pageSize),
             ]
         )
-        let hot = pageNum == 0
-            ? ((json["hot_comment"] as? [String: Any])?["commentlist"] as? [[String: Any]] ?? [])
-            : []
-        let normal = (json["comment"] as? [String: Any])?["commentlist"] as? [[String: Any]] ?? []
-        let total = QQMusicHelpers.int((json["comment"] as? [String: Any])?["commenttotal"])
 
-        var seen = Set<String>()
-        var comments: [ProviderSongComment] = []
-        for (idx, item) in (hot + normal).enumerated() {
-            let rootID = QQMusicHelpers.str(item["rootcommentid"])
-            let commentID = QQMusicHelpers.str(item["commentid"])
-            let key = "\(rootID)_\(commentID)"
-            guard key != "_", seen.insert(key).inserted else { continue }
-            let rawContent = QQMusicHelpers.str(item["rootcommentcontent"])
-            let content = QQMusicHelpers.decodeCommentEmoji(rawContent).replacingOccurrences(of: "\\n", with: "\n")
-            guard !content.isEmpty else { continue }
-            var nick = QQMusicHelpers.str(item["nick"])
-            if nick.isEmpty { nick = QQMusicHelpers.str(item["rootcommentnick"]) }
-            if nick.hasPrefix("@") { nick = String(nick.dropFirst()) }
-            let avatarURL = QQMusicHelpers.normalizedImageURL(item["avatarurl"])
-            let t = QQMusicHelpers.double(item["time"]) ?? 0
-            let date = t > 0 ? Date(timeIntervalSince1970: t) : Date()
-            let stableID = Int(commentID) ?? PlatformCatalogStore.identifier(provider: .qq, kind: "comment", value: key)
-            comments.append(ProviderSongComment(
-                id: stableID,
-                content: content,
-                nickname: nick,
-                avatarURL: avatarURL,
-                time: date,
-                likedCount: QQMusicHelpers.int(item["praisenum"]),
-                isHot: idx < hot.count
-            ))
+        let hotBlock = json["hot_comment"] as? [String: Any]
+        let normalBlock = json["comment"] as? [String: Any]
+
+        if sort == .hot {
+            let primaryRaw: [[String: Any]]
+            let total: Int
+            if safeOffset == 0 {
+                let hotList = hotBlock?["commentlist"] as? [[String: Any]] ?? []
+                if !hotList.isEmpty {
+                    primaryRaw = hotList
+                    let hotTotal = QQMusicHelpers.int(hotBlock?["commenttotal"])
+                    total = hotTotal > 0 ? hotTotal : hotList.count
+                } else {
+                    primaryRaw = normalBlock?["commentlist"] as? [[String: Any]] ?? []
+                    total = QQMusicHelpers.int(normalBlock?["commenttotal"])
+                }
+            } else {
+                let pagedHot = (normalBlock?["commentlist"] as? [[String: Any]]) ?? (hotBlock?["commentlist"] as? [[String: Any]]) ?? []
+                primaryRaw = pagedHot
+                let t1 = QQMusicHelpers.int(normalBlock?["commenttotal"])
+                let t2 = QQMusicHelpers.int(hotBlock?["commenttotal"])
+                total = t1 > 0 ? t1 : t2
+            }
+            let mapped = Self.mapComments(primaryRaw)
+            let sliced = start < mapped.count ? Array(mapped[start..<min(start + limit, mapped.count)]) : []
+            let hasMore = !sliced.isEmpty && (safeOffset + sliced.count < total)
+            return SongCommentsPage(comments: [], hotComments: sliced, total: total, more: hasMore, hasMore: hasMore)
+        } else {
+            let normalRaw = normalBlock?["commentlist"] as? [[String: Any]] ?? []
+            let total = QQMusicHelpers.int(normalBlock?["commenttotal"])
+            let mapped = Self.mapComments(normalRaw)
+            let sliced = start < mapped.count ? Array(mapped[start..<min(start + limit, mapped.count)]) : []
+            let hasMore = !sliced.isEmpty && (safeOffset + sliced.count < total)
+            return SongCommentsPage(comments: sliced, hotComments: [], total: total, more: hasMore, hasMore: hasMore)
         }
-        return try PlatformCatalogStore.commentsPage(comments, total: total, offset: offset)
     }
 }

@@ -25,6 +25,9 @@ struct LyricsPanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+        .task(id: player.currentTrack?.id) {
+            await player.loadCurrentLyricsIfNeeded()
+        }
     }
 
     private var header: some View {
@@ -94,6 +97,20 @@ struct LyricsPanel: View {
             }
         } else if player.lyrics?.isInstrumental == true {
             EmptyStateView(icon: "music.quarternote.3", title: "纯音乐", subtitle: "请欣赏")
+        } else if player.lyrics != nil {
+            EmptyStateView(icon: "quote.bubble", title: "暂无歌词")
+        } else if player.lyricsLoadFailed {
+            VStack(spacing: Theme.Spacing.control) {
+                Text("歌词加载失败")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                Button("重新加载") {
+                    Task { await player.loadCurrentLyricsIfNeeded() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if player.hasCurrentTrack {
             VStack(spacing: Theme.Spacing.control) {
                 ProgressView().controlSize(.small)
@@ -203,6 +220,9 @@ struct QueuePanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+        .task(id: player.currentTrack?.id) {
+            await player.loadCurrentLyricsIfNeeded()
+        }
     }
 
     private func header(upcomingCount: Int) -> some View {

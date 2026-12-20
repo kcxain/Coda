@@ -15,6 +15,16 @@ struct UserProfile: Codable, Hashable {
         case userId, nickname, avatarUrl, backgroundUrl, signature, vipType
     }
 
+    init(userId: Int, nickname: String, avatarUrl: String? = nil,
+         backgroundUrl: String? = nil, signature: String? = nil, vipType: Int = 0) {
+        self.userId = userId
+        self.nickname = nickname
+        self.avatarUrl = avatarUrl
+        self.backgroundUrl = backgroundUrl
+        self.signature = signature
+        self.vipType = vipType
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         userId = try c.decode(Int.self, forKey: .userId)
@@ -283,6 +293,20 @@ struct AlbumDetail: Decodable, Hashable {
         case id, name, picUrl, artist, publishTime, description, company, size, subType
     }
 
+    init(id: Int, name: String, picUrl: String? = nil, artist: ArtistSummary? = nil,
+         publishTime: Int = 0, description: String? = nil, company: String? = nil,
+         size: Int = 0, subType: String? = nil) {
+        self.id = id
+        self.name = name
+        self.picUrl = picUrl
+        self.artist = artist
+        self.publishTime = publishTime
+        self.description = description
+        self.company = company
+        self.size = size
+        self.subType = subType
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
@@ -453,6 +477,23 @@ struct SongURLData: Decodable, Hashable {
         case id, url, br, size, type, level, fee, freeTrialInfo, time, code, md5
     }
 
+    init(id: Int, url: String?, br: Int = 0, size: Int = 0, type: String? = nil,
+         level: String? = nil, fee: Int = 0, freeTrialInfo: FreeTrialInfo? = nil,
+         time: Int = 0, code: Int? = nil, md5: String? = nil) {
+        self.id = id
+        self.url = url
+        self.br = br
+        self.size = size
+        self.type = type
+        self.level = level
+        self.reportedLevel = level
+        self.fee = fee
+        self.freeTrialInfo = freeTrialInfo
+        self.time = time
+        self.code = code
+        self.md5 = md5
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
@@ -492,6 +533,14 @@ struct CloudSongItem: Decodable, Hashable, Identifiable {
     init(track: Track, fileSize: Int) {
         songId = track.id; songName = track.name; artist = track.artistNames
         self.fileSize = fileSize; simpleSong = track
+    }
+
+    init(songId: Int, songName: String?, artist: String? = nil, fileSize: Int = 0, simpleSong: Track? = nil) {
+        self.songId = songId
+        self.songName = songName
+        self.artist = artist
+        self.fileSize = fileSize
+        self.simpleSong = simpleSong
     }
 
     private enum CodingKeys: String, CodingKey {

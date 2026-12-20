@@ -66,7 +66,7 @@ final class IdleMemoryEviction {
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     /// Dedicated session without `URLCache` so covers aren't double-cached
-    /// alongside `ImageCache`'s own 256 MB disk cache.
+    /// alongside `ImageCache`'s own disk cache.
     private static let defaultSession: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.urlCache = nil
@@ -103,6 +103,7 @@ actor ImageCache {
     private let session: URLSession
     private let offlineArtwork: @Sendable (URL) async -> Data?
     private var generation: UInt64 = 0
+    private var trimTask: Task<(bytes: Int64, keys: Set<String>)?, Never>?
     private struct Request {
         let generation: UInt64
         let task: Task<PlatformImage?, Never>
@@ -111,7 +112,7 @@ actor ImageCache {
     private var inflight: [String: Request] = [:]
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = ImageCache.defaultSession,
-         lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
+         lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 96 * 1_024 * 1_024,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
         self.directory = directory
@@ -135,8 +136,7 @@ actor ImageCache {
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
-        let scope = await MainActor.run { DownloadManager.scope }
-        return OfflineMetadataStore.shared.cachedArtworkData(url: url, scope: scope)
+        OfflineMetadataStore.shared.cachedArtworkData(url: url, scope: DownloadManager.scope)
     }
 
     /// Surface local pixels before waiting for a larger version. The returned
@@ -155,14 +155,16 @@ actor ImageCache {
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
         let task = Task<PlatformImage?, Never> { [self] in
-            if diskBytes == nil { try? trimDisk() }
+            if diskBytes == nil { await trimDiskOffActor() }
             let resident = memory.object(forKey: url.absoluteString as NSString)
             let diskKey = Self.cacheKey(for: sourceURL)
-            let exact = await diskImage(for: diskKey, requestedURL: url)
             let fileURL = directory.appendingPathComponent(diskKey)
-            let fetchedAt = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let diskHit = await diskImage(for: diskKey, requestedURL: url)
+            let exact = diskHit?.image
+            let fetchedAt = diskHit?.modifiedAt
             if let exact, let fetchedAt, isFresh(fetchedAt) {
-                touch(fileURL)
+                let timestamp = now()
+                await Self.touchFile(fileURL, timestamp: timestamp)
                 store(exact, url: url, fetchedAt: fetchedAt, generation: requestGeneration)
                 return exact
             }
@@ -191,8 +193,9 @@ actor ImageCache {
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {
-                write(data, to: fileURL)
-                store(image, url: url, fetchedAt: now(), generation: requestGeneration)
+                let fetchedAt = now()
+                store(image, url: url, fetchedAt: fetchedAt, generation: requestGeneration)
+                await writeOffActor(data, to: fileURL, timestamp: fetchedAt, generation: requestGeneration)
             }
             return image
         }
@@ -274,31 +277,69 @@ actor ImageCache {
                          cost: Int(image.size.width * image.size.height * 4))
     }
 
-    private func touch(_ url: URL) {
+    @concurrent private nonisolated static func touchFile(_ url: URL, timestamp: Date) async {
         var values = URLResourceValues()
-        values.contentAccessDate = now()
+        values.contentAccessDate = timestamp
         var url = url
         try? url.setResourceValues(values)
     }
 
-    private func write(_ data: Data, to url: URL) {
+    @concurrent private nonisolated static func writeFile(_ data: Data, to url: URL, timestamp: Date) async throws -> Int64 {
+        let oldSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: url.path)
+        var values = URLResourceValues()
+        values.contentAccessDate = timestamp
+        var mutableURL = url
+        try? mutableURL.setResourceValues(values)
+        return Int64(data.count) - Int64(oldSize)
+    }
+
+    private func writeOffActor(_ data: Data, to url: URL, timestamp: Date, generation requestGeneration: UInt64) async {
         do {
-            let oldSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
-            touch(url)
+            let delta = try await Self.writeFile(data, to: url, timestamp: timestamp)
+            guard self.generation == requestGeneration else {
+                // `clear()` landed while this off-actor write was in flight: drop the late file.
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
             let name = url.lastPathComponent
             diskKeys.withLock { $0?.insert(name) }
-            if let diskBytes { self.diskBytes = diskBytes - Int64(oldSize) + Int64(data.count) }
-            if diskBytes.map({ $0 > maximumDiskBytes }) ?? true { try trimDisk() }
+            if let diskBytes { self.diskBytes = max(0, diskBytes + delta) }
+            if diskBytes.map({ $0 > maximumDiskBytes }) ?? true {
+                await trimDiskOffActor()
+            }
         } catch {
             // A failed disk write must not prevent displaying the fetched image.
-            diskBytes = nil
-            diskKeys.withLock { $0 = nil }
+            if self.generation == requestGeneration {
+                diskBytes = nil
+                diskKeys.withLock { $0 = nil }
+            }
         }
     }
 
-    private func trimDisk() throws {
+    /// Coalesces directory scans and LRU eviction off the actor executor so hot
+    /// cache lookups never queue behind filesystem enumeration.
+    private func trimDiskOffActor() async {
+        if let existing = trimTask {
+            _ = await existing.value
+            return
+        }
+        let requestGeneration = generation
+        let dir = directory
+        let limit = maximumDiskBytes
+        let task = Task.detached(priority: .utility) { () -> (bytes: Int64, keys: Set<String>)? in
+            try? Self.scanAndTrimDisk(directory: dir, maximumDiskBytes: limit)
+        }
+        trimTask = task
+        let result = await task.value
+        if trimTask == task { trimTask = nil }
+        guard generation == requestGeneration, let result else { return }
+        diskBytes = result.bytes
+        diskKeys.withLock { $0 = result.keys }
+    }
+
+    private nonisolated static func scanAndTrimDisk(directory: URL, maximumDiskBytes: Int64) throws -> (bytes: Int64, keys: Set<String>) {
         let files = try FileManager.default.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentAccessDateKey, .contentModificationDateKey, .isRegularFileKey])
         let entries = try files.compactMap { url -> (URL, Int64, Date)? in
@@ -314,16 +355,18 @@ actor ImageCache {
             keys.remove(url.lastPathComponent)
             bytes -= size
         }
-        diskBytes = bytes
-        diskKeys.withLock { $0 = keys }
+        return (bytes, keys)
     }
 
     /// Disk reads and decoding run off the actor: one large cover must not
     /// queue every other row's lookup, write and inflight bookkeeping behind it.
-    @concurrent private nonisolated func diskImage(for key: String, requestedURL: URL) async -> PlatformImage? {
+    @concurrent private nonisolated func diskImage(for key: String, requestedURL: URL) async -> (image: PlatformImage, modifiedAt: Date?)? {
         if let known = diskKeys.withLock({ $0 }), !known.contains(key) { return nil }
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(key)) else { return nil }
-        return Self.decode(data, for: requestedURL)
+        let fileURL = directory.appendingPathComponent(key)
+        guard let data = try? Data(contentsOf: fileURL),
+              let image = Self.decode(data, for: requestedURL) else { return nil }
+        let modifiedAt = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        return (image, modifiedAt)
     }
 
     @concurrent private nonisolated static func decoded(_ data: Data, for url: URL) async -> PlatformImage? {
@@ -426,7 +469,7 @@ actor ImageCache {
             if let entry = memory.object(forKey: candidate.absoluteString as NSString),
                let preview = Self.preview(entry.image, for: url) { return preview }
             let key = Self.cacheKey(for: candidate)
-            if let image = await diskImage(for: key, requestedURL: url) { return image }
+            if let hit = await diskImage(for: key, requestedURL: url) { return hit.image }
         }
         return nil
     }
@@ -444,6 +487,8 @@ actor ImageCache {
     /// before the clear cannot refill either disk or memory caches afterwards.
     func clear() throws {
         generation += 1
+        trimTask?.cancel()
+        trimTask = nil
         diskBytes = 0
         diskKeys.withLock { $0 = [] }
         memory.removeAllObjects()

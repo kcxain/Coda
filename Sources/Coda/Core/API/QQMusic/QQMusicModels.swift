@@ -374,8 +374,11 @@ enum QQMusicAuth {
         return QQCollectionCredential(id: id, key: foundKey, loginType: loginType, encryptedID: encryptedID)
     }
 
+    private static let whitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
     static func isPlaceholderNickname(_ value: String?) -> Bool {
-        let stripped = (value ?? "").replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        let raw = value ?? ""
+        let stripped = whitespaceRegex.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
         return stripped.isEmpty || stripped.hasPrefix("QQ音乐用户")
     }
 
@@ -545,10 +548,13 @@ enum QQMusicHelpers {
         return Int(e)
     }
 
+    private static let brTagRegex = try! NSRegularExpression(pattern: #"<br\s*/?>"#, options: [.caseInsensitive])
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let numericEntityRegex = try! NSRegularExpression(pattern: #"&#(\d+);"#)
+    private static let commentEmojiRegex = try! NSRegularExpression(pattern: #"\[em\](e\d+)\[/em\]"#)
+
     static func percentEncode(_ string: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
+        NativePlatformHTTP.percentEncode(string)
     }
 
     static func queryString(_ params: [(String, String)]) -> String {
@@ -626,16 +632,14 @@ enum QQMusicHelpers {
     static func plainText(_ value: Any?) -> String {
         var s = str(value)
         guard !s.isEmpty else { return "" }
-        s = s.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
-        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);"#) {
-            let ns = s as NSString
-            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
-            for match in matches.reversed() {
-                if let code = UInt32(ns.substring(with: match.range(at: 1))),
-                   let scalar = UnicodeScalar(min(code, 0x10FFFF)) {
-                    s = (s as NSString).replacingCharacters(in: match.range, with: String(scalar))
-                }
+        s = brTagRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+        s = htmlTagRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        let ns = s as NSString
+        let matches = numericEntityRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        for match in matches.reversed() {
+            if let code = UInt32(ns.substring(with: match.range(at: 1))),
+               let scalar = UnicodeScalar(min(code, 0x10FFFF)) {
+                s = (s as NSString).replacingCharacters(in: match.range, with: String(scalar))
             }
         }
         return s
@@ -648,10 +652,9 @@ enum QQMusicHelpers {
     }
 
     static func decodeCommentEmoji(_ raw: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\[em\](e\d+)\[/em\]"#) else { return raw }
         var result = raw
         let ns = raw as NSString
-        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        let matches = commentEmojiRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
         for match in matches.reversed() {
             let code = ns.substring(with: match.range(at: 1))
             let emoji = QQMusicConstants.commentEmojis[code] ?? ""
@@ -668,30 +671,7 @@ enum QQMusicHelpers {
     }
 
     static func parseFlacTier(_ bytes: Data) -> AudioQuality? {
-        guard bytes.count >= 42,
-              bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43 else {
-            return nil
-        }
-        var offset = 4
-        while offset + 4 <= bytes.count {
-            let h = bytes[offset]
-            let isLast = (h & 0x80) != 0
-            let blockType = h & 0x7F
-            let len = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
-            offset += 4
-            if blockType == 0 && len >= 18 && offset + 18 <= bytes.count {
-                let b10 = Int(bytes[offset + 10])
-                let b11 = Int(bytes[offset + 11])
-                let b12 = Int(bytes[offset + 12])
-                let b13 = Int(bytes[offset + 13])
-                let sampleRate = (b10 << 12) | (b11 << 4) | (b12 >> 4)
-                let bitDepth = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1
-                return (sampleRate > 48_000 || bitDepth > 16) ? .hires : .lossless
-            }
-            offset += len
-            if isLast { break }
-        }
-        return nil
+        AudioQualityCheck.flacTier(header: bytes)
     }
 
     static func unwrapSong(_ item: [String: Any]) -> [String: Any] {

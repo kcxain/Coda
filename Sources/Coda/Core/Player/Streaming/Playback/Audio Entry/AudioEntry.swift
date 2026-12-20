@@ -227,10 +227,6 @@ extension AudioEntry: AudioStreamSourceDelegate {
     func endOfFileOccurred(source: CoreAudioStreamSource) {
         delegate?.endOfFileOccurred(source: source)
     }
-
-    func metadataReceived(data: [String: String]) {
-        delegate?.metadataReceived(data: data)
-    }
 }
 
 extension AudioEntry: Equatable {

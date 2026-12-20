@@ -17,6 +17,7 @@ final class PlatformCatalogStore {
         /// First-song cover of each platform's 「我喜欢」, keyed by playlist ID.
         var likedCovers: [Int: String]? = nil
     }
+    nonisolated private static let maxEphemeralSongs = 5_000
     private let url = CodaPaths.applicationSupport.appendingPathComponent("platform-catalog.json")
     private var loadedCatalog: Catalog?
     private var catalogLoad: Task<Catalog, Never>?
@@ -25,7 +26,36 @@ final class PlatformCatalogStore {
     private var saveAfter: ContinuousClock.Instant = .now
     private var isWriting = false
     private var needsWriteAgain = false
+    private var touchCounter: UInt64 = 0
+    private var songTouchOrder: [Int: UInt64] = [:]
+    private var pinnedSongIDs: Set<Int> = []
     private init() {}
+
+    private func touchSong(_ id: Int, pin: Bool = false) {
+        touchCounter &+= 1
+        songTouchOrder[id] = touchCounter
+        if pin { pinnedSongIDs.insert(id) }
+    }
+
+    nonisolated static func trim(
+        _ catalog: inout Catalog,
+        pinnedSongIDs: Set<Int>,
+        touchOrder: [Int: UInt64],
+        maxEphemeralSongs: Int = maxEphemeralSongs
+    ) {
+        guard catalog.songs.count > maxEphemeralSongs else { return }
+        let unpinned = catalog.songs.keys.filter { !pinnedSongIDs.contains($0) }
+        guard unpinned.count > maxEphemeralSongs else { return }
+        let excess = unpinned.count - maxEphemeralSongs
+        let victims = unpinned.sorted { lhs, rhs in
+            let lt = touchOrder[lhs] ?? 0
+            let rt = touchOrder[rhs] ?? 0
+            return lt != rt ? lt < rt : lhs < rhs
+        }.prefix(excess)
+        for id in victims {
+            catalog.songs.removeValue(forKey: id)
+        }
+    }
 
     private nonisolated static func readCatalog(at url: URL) -> Catalog {
         guard let data = try? Data(contentsOf: url),
@@ -123,6 +153,13 @@ final class PlatformCatalogStore {
             needsWriteAgain = true
             return
         }
+        guard loadedCatalog != nil else { return }
+        if loadedCatalog!.songs.count > Self.maxEphemeralSongs {
+            Self.trim(&loadedCatalog!, pinnedSongIDs: pinnedSongIDs, touchOrder: songTouchOrder)
+            if songTouchOrder.count > loadedCatalog!.songs.count + 512 {
+                songTouchOrder = songTouchOrder.filter { loadedCatalog!.songs[$0.key] != nil }
+            }
+        }
         guard let snapshot = loadedCatalog else { return }
         isWriting = true
         needsWriteAgain = false
@@ -166,12 +203,18 @@ final class PlatformCatalogStore {
         let names = (artists: [ArtistRef(id: 0, name: song.artists)],
                      album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString ?? ""))
         var changed = false
+        let artistCountBefore = catalog.artists.count
+        let albumCountBefore = catalog.albums.count
         let mapping = provider.platform as? any PlatformSongCatalog
         mapping?.registerReferences(of: song)
+        if catalog.artists.count != artistCountBefore || catalog.albums.count != albumCountBefore {
+            changed = true
+        }
         let credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
         if put(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song), \.songs, id) {
             changed = true
         }
+        touchSong(id)
         if shouldPersist && changed { persist() }
         return (Track(id: id, song: song, artists: credits.artists, album: credits.album), changed)
     }
@@ -230,6 +273,7 @@ final class PlatformCatalogStore {
         guard let song = track.platformSong else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
         put(Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song), \.songs, track.id)
+        touchSong(track.id, pin: true)
     }
 
     static func preferredPlaybackMetadata(cached: ProviderSong?, incoming: ProviderSong) -> ProviderSong {
@@ -255,7 +299,10 @@ final class PlatformCatalogStore {
     }
 
     func song(_ id: Int) throws -> ProviderSong {
-        if let song = catalog.songs[id], source(song.source) == provider { return song }
+        if let song = catalog.songs[id], source(song.source) == provider {
+            touchSong(id)
+            return song
+        }
         // A NetEase song saved before plugins is known by its ID alone.
         guard id > 0, provider == .netease else { throw MusicProviderError.missingTrack }
         return ProviderSong(id: id, name: "", artists: "", album: "", coverURL: nil, duration: 0, reference: .netease)
@@ -442,16 +489,23 @@ final class PlatformCatalogStore {
         return ProviderArtist(id: String(id), name: "", coverURL: nil, source: .netease)
     }
 
-    static func commentObject(_ comment: ProviderSongComment) -> [String: Any] {
-        ["commentId": comment.id, "content": comment.content, "time": comment.time.timeIntervalSince1970 * 1000,
-         "likedCount": comment.likedCount, "user": ["userId": 0, "nickname": comment.nickname, "avatarUrl": comment.avatarURL?.absoluteString ?? ""]]
-    }
-
     /// One page of comments; platforms without hot comments repeat the page as hot.
-    static func commentsPage(_ comments: [ProviderSongComment], total: Int, offset: Int) throws -> SongCommentsPage {
-        let mapped = comments.map(commentObject)
-        return try decode(SongCommentsPage.self, ["comments": mapped, "hotComments": mapped, "total": total,
-                                                  "more": !mapped.isEmpty && offset + mapped.count < total])
+    static func commentsPage(_ comments: [ProviderSongComment], total: Int, offset: Int) -> SongCommentsPage {
+        let mapped = comments.map { comment in
+            SongComment(
+                commentId: comment.id,
+                user: SongComment.Author(
+                    userId: 0,
+                    nickname: comment.nickname,
+                    avatarUrl: comment.avatarURL?.absoluteString ?? ""
+                ),
+                content: comment.content,
+                time: comment.time.timeIntervalSince1970 * 1000,
+                likedCount: comment.likedCount
+            )
+        }
+        let hasMore = !mapped.isEmpty && offset + mapped.count < total
+        return SongCommentsPage(comments: mapped, hotComments: mapped, total: total, more: hasMore, hasMore: hasMore)
     }
 
     // Library and search reads: each platform's adapter serves them.
@@ -495,15 +549,6 @@ final class PlatformCatalogStore {
         return result
     }
 
-    func reconcileCreatedPlaylists(remote: [ProviderPlaylist], ownerID: String) -> [ProviderPlaylist] {
-        let pending = catalog.pendingCreated ?? [:]
-        let merged = Self.mergePendingPlaylists(remote: remote,
-            pending: pending.filter { source($0.value.source) == provider }, ownerID: ownerID)
-        let updated = pending.filter { source($0.value.source) != provider }.merging(merged.remaining) { _, new in new }
-        if catalog.pendingCreated != updated { catalog.pendingCreated = updated }
-        return merged.visible
-    }
-
     /// NetEase draws 「我喜欢」 as its first song's cover with a heart; the
     /// other platforms get the same artwork, composed by `ImageCache`.
     private func likedCover(for id: Int) -> String? {
@@ -537,10 +582,6 @@ final class PlatformCatalogStore {
 
     func restoredPlaySource(_ source: PlaySource) -> PlaySource {
         source
-    }
-
-    func isQishuiChart(_ id: Int) -> Bool {
-        catalog.charts.contains(id) && catalog.playlists[id]?.source == .qishui
     }
 
     func registerProviderAlbums(_ items: [ProviderAlbum], provider: MusicProvider) throws -> [AlbumSummary] {
@@ -597,25 +638,50 @@ final class PlatformCatalogStore {
         return try await qualities.knownQualities(for: item, id: id)
     }
 
+    private static func songURLData(id: Int, item: ProviderSong, stream: PlatformStream) -> SongURLData {
+        SongURLData(
+            id: id,
+            url: stream.url,
+            br: stream.bitrate ?? 0,
+            size: stream.size ?? 0,
+            type: stream.format,
+            level: stream.level,
+            time: stream.durationMS ?? Int(item.duration * 1000),
+            code: stream.url == nil ? 404 : 200
+        )
+    }
+
     func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
+        guard !ids.isEmpty else { return [] }
         let ticket = MusicProviderContext.shared.ticket
         let playback = try MusicLibrary.capability((any PlatformPlayback).self)
         let quality = ProviderAudioQuality(rawValue: level) ?? .hires
-        var result: [SongURLData] = []
-        for id in ids {
+        let items = try ids.map { id -> (id: Int, song: ProviderSong) in
             let item = try song(id)
-            let stream = try await playback.stream(for: item, quality: quality, level: level, single: ids.count == 1)
-            try MusicProviderContext.shared.check(ticket)
-            var object: [String: Any] = ["id": id, "time": stream.durationMS ?? Int(item.duration * 1000),
-                                         "code": stream.url == nil ? 404 : 200]
-            object["url"] = stream.url
-            object["level"] = stream.level
-            object["br"] = stream.bitrate
-            object["size"] = stream.size
-            object["type"] = stream.format
-            result.append(try Self.decode(SongURLData.self, object))
+            touchSong(id, pin: true)
+            return (id, item)
         }
-        return result
+        if items.count == 1, let only = items.first {
+            let stream = try await playback.stream(for: only.song, quality: quality, level: level, single: true)
+            try MusicProviderContext.shared.check(ticket)
+            return [Self.songURLData(id: only.id, item: only.song, stream: stream)]
+        }
+        let resolved = try await withThrowingTaskGroup(of: (Int, SongURLData).self) { group in
+            for (index, entry) in items.enumerated() {
+                group.addTask { @MainActor in
+                    let stream = try await playback.stream(for: entry.song, quality: quality, level: level, single: false)
+                    return (index, Self.songURLData(id: entry.id, item: entry.song, stream: stream))
+                }
+            }
+            var pairs: [(Int, SongURLData)] = []
+            pairs.reserveCapacity(items.count)
+            for try await pair in group {
+                pairs.append(pair)
+            }
+            return pairs.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        try MusicProviderContext.shared.check(ticket)
+        return resolved
     }
 
 }
@@ -624,21 +690,6 @@ extension PlatformCatalogStore {
     func renamePlaylist(id: Int, name: String) async throws -> String {
         guard provider.descriptor.renamesPlaylists else { throw MusicProviderError.unsupported }
         return try await MusicLibrary.capability((any PlatformPlaylistEditing).self).renamePlaylist(id: id, name: name)
-    }
-}
-
-extension PlatformCatalogStore {
-    static func reconcileDeletedPlaylists(remote: [ProviderPlaylist], pending: Set<Int>)
-        -> (visible: [ProviderPlaylist], remaining: Set<Int>) {
-        (remote.filter { !pending.contains($0.id) }, pending.intersection(Set(remote.map(\.id))))
-    }
-
-    static func mergePendingPlaylists(remote: [ProviderPlaylist], pending: [Int: ProviderPlaylist], ownerID: String)
-        -> (visible: [ProviderPlaylist], remaining: [Int: ProviderPlaylist]) {
-        let ids = Set(remote.map(\.id))
-        var remaining = pending
-        for (id, item) in pending where item.ownerID == ownerID && ids.contains(item.id) { remaining[id] = nil }
-        return (remote + remaining.values.filter { $0.ownerID == ownerID }.sorted { $0.id < $1.id }, remaining)
     }
 }
 

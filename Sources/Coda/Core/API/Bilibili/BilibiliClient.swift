@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 // MARK: - WBI Signer
 
@@ -9,25 +10,23 @@ enum BilibiliWBISigner {
         27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13
     ]
 
-    private static let unreserved = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-    )
     private static let forbidden = CharacterSet(charactersIn: "!'()*")
+    private static let wbiKeyRegex = try! NSRegularExpression(pattern: #"/([0-9a-fA-F]{32})\."#)
 
     static func extractKey(from urlString: String?) -> String? {
         guard let urlString, !urlString.isEmpty else { return nil }
-        guard let regex = try? NSRegularExpression(pattern: #"/([0-9a-fA-F]{32})\."#),
-              let match = regex.firstMatch(in: urlString, range: NSRange(location: 0, length: (urlString as NSString).length))
+        let ns = urlString as NSString
+        guard let match = wbiKeyRegex.firstMatch(in: urlString, range: NSRange(location: 0, length: ns.length))
         else { return nil }
-        return (urlString as NSString).substring(with: match.range(at: 1))
+        return ns.substring(with: match.range(at: 1))
     }
 
     static func encodeQuery(_ params: [String: String], signing: Bool = false) -> String {
         params.keys.sorted().map { key in
             let raw = params[key] ?? ""
             let cleaned = signing ? raw.components(separatedBy: forbidden).joined() : raw
-            let ek = key.addingPercentEncoding(withAllowedCharacters: unreserved) ?? key
-            let ev = cleaned.addingPercentEncoding(withAllowedCharacters: unreserved) ?? cleaned
+            let ek = NativePlatformHTTP.percentEncode(key)
+            let ev = NativePlatformHTTP.percentEncode(cleaned)
             return "\(ek)=\(ev)"
         }.joined(separator: "&")
     }
@@ -48,17 +47,43 @@ enum BilibiliWBISigner {
     }
 }
 
-// MARK: - No-Redirect Delegate (for b23.tv / bili2233.cn)
+// MARK: - Shared Lock-Protected Session Store
 
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
+/// Synchronously shared between `BilibiliPlatform` (@MainActor) and `BilibiliClient` (actor)
+/// so credential restores, renewals, and clears never race with in-flight API requests.
+final class BilibiliSessionStore: Sendable {
+    struct State: Sendable {
+        var credentials: [String: String] = [:]
+        var fingerprint: String? = nil
+        var generation: UInt64 = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var credentials: [String: String] {
+        lock.withLock { $0.credentials }
+    }
+
+    var fingerprint: String? {
+        lock.withLock { $0.fingerprint }
+    }
+
+    var hasCredentials: Bool {
+        lock.withLock { $0.credentials["SESSDATA"] != nil && $0.credentials["bili_jct"] != nil }
+    }
+
+    func snapshot() -> (credentials: [String: String], generation: UInt64) {
+        lock.withLock { ($0.credentials, $0.generation) }
+    }
+
+    func update(credentials: [String: String], fingerprint: String?) {
+        lock.withLock { state in
+            if state.credentials != credentials {
+                state.credentials = credentials
+                state.generation &+= 1
+            }
+            state.fingerprint = fingerprint
+        }
     }
 }
 
@@ -69,6 +94,7 @@ actor BilibiliClient {
         case search, suggestions, account, sign, fingerprint
         case favorites, video, artist, albums, related, recommendations, charts
         case comments, lyrics, audio, shortLink, media, qr, api
+        case resume, heartbeat
     }
 
     struct AccountInspection: Sendable {
@@ -100,6 +126,13 @@ actor BilibiliClient {
 
     private static let maxCacheEntries = 16
     private static let maxCacheBytes = 2 * 1024 * 1024
+    private static let videoRedirectRegex = try! NSRegularExpression(
+        pattern: #"^https?://(?:(?:www|m)\.)?bilibili\.com/video/"#,
+        options: [.caseInsensitive]
+    )
+    private static let qualityRank: [AudioQuality: Int] = [
+        .standard: 1, .higher: 2, .exhigh: 3, .lossless: 4, .hires: 5, .jyeffect: 6, .sky: 7, .jymaster: 8
+    ]
 
     private struct CooldownEntry {
         let until: Date
@@ -107,21 +140,25 @@ actor BilibiliClient {
     }
 
     private let session: URLSession
-    private let noRedirectDelegate = NoRedirectSessionDelegate()
     private lazy var noRedirectSession: URLSession = NativePlatformHTTP.makeEphemeralSession(
-        requestTimeout: 10, resourceTimeout: 15, delegate: noRedirectDelegate
+        requestTimeout: 10, resourceTimeout: 15, delegate: NativePlatformHTTP.noRedirectDelegate
     )
 
-    private var sessionCredentials: [String: String] = [:]
+    private let sessionStore: BilibiliSessionStore
+    private var observedGeneration: UInt64 = 0
     private var guestFingerprint: [String: String] = [:]
     private var wbiKeys: (img: String, sub: String, expiresAt: Date)?
+    private var fingerprintTask: Task<Void, Never>?
+    private var wbiTask: Task<(String, String), Error>?
     private var cache: [String: CacheEntry] = [:]
     private var cooldowns: [String: CooldownEntry] = [:]
     private var nextSearchTime: Date = .distantPast
     private var preferredHosts: [String: Int] = [:]
     private var lastStreamHost: [String: (host: String, until: Date)] = [:]
 
-    init() {
+    init(sessionStore: BilibiliSessionStore = .init()) {
+        self.sessionStore = sessionStore
+        self.observedGeneration = sessionStore.snapshot().generation
         self.session = NativePlatformHTTP.makeEphemeralSession(
             requestTimeout: 15, resourceTimeout: 30
         )
@@ -129,18 +166,31 @@ actor BilibiliClient {
 
     // MARK: - Session Management
 
-    func setSession(_ credentials: [String: String]?) {
-        let next = credentials ?? [:]
-        if next != sessionCredentials {
-            sessionCredentials = next
+    nonisolated var hasCredentials: Bool {
+        sessionStore.hasCredentials
+    }
+
+    @discardableResult
+    private func syncSessionIfNeeded() -> [String: String] {
+        let snap = sessionStore.snapshot()
+        if snap.generation != observedGeneration {
+            observedGeneration = snap.generation
             wbiKeys = nil
+            wbiTask = nil
             cache.removeAll()
             cooldowns.removeAll()
         }
+        return snap.credentials
+    }
+
+    func setSession(_ credentials: [String: String]?) {
+        let next = credentials ?? [:]
+        sessionStore.update(credentials: next, fingerprint: nil)
+        _ = syncSessionIfNeeded()
     }
 
     func currentCredentials() -> [String: String] {
-        sessionCredentials
+        syncSessionIfNeeded()
     }
 
     func invalidate(group: String) {
@@ -159,8 +209,9 @@ actor BilibiliClient {
             for (k, v) in override { merged[k] = v }
             return merged
         }
+        let creds = syncSessionIfNeeded()
         var merged = guestFingerprint
-        for (k, v) in sessionCredentials { merged[k] = v }
+        for (k, v) in creds { merged[k] = v }
         return merged
     }
 
@@ -177,40 +228,58 @@ actor BilibiliClient {
         if BilibiliValidators.safeCookie(merged["buvid3"]) || BilibiliValidators.safeCookie(merged["buvid4"]) {
             return
         }
-        if let fp = try? await get(
-            "frontend/finger/spi",
-            params: [:],
-            stage: .fingerprint,
-            ttl: 3600,
-            group: "device"
-        ) {
-            if let b3 = fp["b_3"]?.string, BilibiliValidators.safeCookie(b3) {
-                guestFingerprint["buvid3"] = b3
-            }
-            if let b4 = fp["b_4"]?.string, BilibiliValidators.safeCookie(b4) {
-                guestFingerprint["buvid4"] = b4
+        if let active = fingerprintTask {
+            await active.value
+            return
+        }
+        let task = Task {
+            if let fp = try? await self.get(
+                "frontend/finger/spi",
+                params: [:],
+                stage: .fingerprint,
+                ttl: 3600,
+                group: "device"
+            ) {
+                if let b3 = fp["b_3"]?.string, BilibiliValidators.safeCookie(b3) {
+                    self.guestFingerprint["buvid3"] = b3
+                }
+                if let b4 = fp["b_4"]?.string, BilibiliValidators.safeCookie(b4) {
+                    self.guestFingerprint["buvid4"] = b4
+                }
             }
         }
+        fingerprintTask = task
+        await task.value
+        if fingerprintTask == task { fingerprintTask = nil }
     }
 
     private func ensureWBIKeys() async throws -> (String, String) {
+        _ = syncSessionIfNeeded()
         if let cached = wbiKeys, cached.expiresAt > Date() {
             return (cached.img, cached.sub)
         }
-        let nav = try await get(
-            "web-interface/nav",
-            params: [:],
-            stage: .sign,
-            ttl: 600,
-            group: "nav",
-            allowGuestNav: true
-        )
-        guard let imgKey = BilibiliWBISigner.extractKey(from: nav["wbi_img"]?["img_url"]?.string),
-              let subKey = BilibiliWBISigner.extractKey(from: nav["wbi_img"]?["sub_url"]?.string) else {
-            throw BilibiliError.network("未取得有效的 WBI 密钥")
+        if let active = wbiTask {
+            return try await active.value
         }
-        wbiKeys = (imgKey, subKey, Date().addingTimeInterval(600))
-        return (imgKey, subKey)
+        let task = Task<(String, String), Error> {
+            let nav = try await self.get(
+                "web-interface/nav",
+                params: [:],
+                stage: .sign,
+                ttl: 600,
+                group: "nav",
+                allowGuestNav: true
+            )
+            guard let imgKey = BilibiliWBISigner.extractKey(from: nav["wbi_img"]?["img_url"]?.string),
+                  let subKey = BilibiliWBISigner.extractKey(from: nav["wbi_img"]?["sub_url"]?.string) else {
+                throw BilibiliError.network("未取得有效的 WBI 密钥")
+            }
+            self.wbiKeys = (imgKey, subKey, Date().addingTimeInterval(600))
+            return (imgKey, subKey)
+        }
+        wbiTask = task
+        defer { if wbiTask == task { wbiTask = nil } }
+        return try await task.value
     }
 
     // MARK: - Core HTTP
@@ -235,11 +304,12 @@ actor BilibiliClient {
     private func paceIfNeeded(stage: RequestStage) async throws {
         guard stage == .search else { return }
         let now = Date()
-        if nextSearchTime > now {
-            let delay = nextSearchTime.timeIntervalSince(now)
+        let slot = max(now, nextSearchTime)
+        nextSearchTime = slot.addingTimeInterval(0.75)
+        let delay = slot.timeIntervalSince(now)
+        if delay > 0 {
             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
-        nextSearchTime = Date().addingTimeInterval(0.75)
     }
 
     func get(
@@ -250,8 +320,10 @@ actor BilibiliClient {
         ttl: TimeInterval = 60,
         group: String = "",
         allowGuestNav: Bool = false,
-        overrideCredentials: [String: String]? = nil
+        overrideCredentials: [String: String]? = nil,
+        timeout: TimeInterval = 12
     ) async throws -> JSONValue {
+        _ = syncSessionIfNeeded()
         let cacheKey = "\(stage.rawValue):\(path)?\(BilibiliWBISigner.encodeQuery(params))\(sign ? "#wbi" : "")"
         if ttl > 0, overrideCredentials == nil, let cached = cache[cacheKey], cached.expiresAt > Date(),
            let decoded = try? JSONDecoder().decode(JSONValue.self, from: cached.rawJSON) {
@@ -265,7 +337,8 @@ actor BilibiliClient {
             sign: sign,
             stage: stage,
             allowGuestNav: allowGuestNav,
-            overrideCredentials: overrideCredentials
+            overrideCredentials: overrideCredentials,
+            timeout: timeout
         ).data
 
         if ttl > 0, overrideCredentials == nil,
@@ -296,9 +369,11 @@ actor BilibiliClient {
     func post(
         _ path: String,
         form: [String: String],
-        stage: RequestStage = .favorites
+        stage: RequestStage = .favorites,
+        timeout: TimeInterval = 12
     ) async throws -> JSONValue {
-        guard let csrf = sessionCredentials["bili_jct"], BilibiliValidators.hex32(csrf) else {
+        let creds = syncSessionIfNeeded()
+        guard let csrf = creds["bili_jct"], BilibiliValidators.hex32(csrf) else {
             throw BilibiliError.authRequired("请先登录哔哩哔哩")
         }
         var body = form
@@ -310,7 +385,8 @@ actor BilibiliClient {
             sign: false,
             stage: stage,
             allowGuestNav: false,
-            overrideCredentials: nil
+            overrideCredentials: nil,
+            timeout: timeout
         ).data
     }
 
@@ -321,24 +397,34 @@ actor BilibiliClient {
         sign: Bool,
         stage: RequestStage,
         allowGuestNav: Bool,
-        overrideCredentials: [String: String]?
+        overrideCredentials: [String: String]?,
+        timeout: TimeInterval = 12,
+        retriedWBI: Bool = false
     ) async throws -> (data: JSONValue, response: HTTPURLResponse) {
+        _ = syncSessionIfNeeded()
         try checkCooldown(stage: stage)
         try await paceIfNeeded(stage: stage)
 
         let isFullURL = path.contains("://")
         let baseURL = isFullURL ? path : (BilibiliConstants.apiBase + path)
-
-        if !isFullURL && path != "frontend/finger/spi" && path != "web-interface/nav"
-            && overrideCredentials == nil {
-            await ensureDeviceFingerprint()
-        }
+        let needsFingerprint = !isFullURL && path != "frontend/finger/spi" && path != "web-interface/nav"
+            && overrideCredentials == nil
 
         let queryString: String
         if sign {
-            let (imgKey, subKey) = try await ensureWBIKeys()
-            queryString = try BilibiliWBISigner.sign(params, imgKey: imgKey, subKey: subKey)
+            if needsFingerprint {
+                async let fp: Void = ensureDeviceFingerprint()
+                async let keys = ensureWBIKeys()
+                let (_, (imgKey, subKey)) = (await fp, try await keys)
+                queryString = try BilibiliWBISigner.sign(params, imgKey: imgKey, subKey: subKey)
+            } else {
+                let (imgKey, subKey) = try await ensureWBIKeys()
+                queryString = try BilibiliWBISigner.sign(params, imgKey: imgKey, subKey: subKey)
+            }
         } else {
+            if needsFingerprint {
+                await ensureDeviceFingerprint()
+            }
             queryString = BilibiliWBISigner.encodeQuery(params)
         }
 
@@ -348,7 +434,7 @@ actor BilibiliClient {
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 12
+        request.timeoutInterval = timeout
         request.setValue(BilibiliConstants.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if stage == .search {
@@ -414,15 +500,35 @@ actor BilibiliClient {
             throw err
         }
 
-        // Risk control / 412 / -412
+        // Risk control / 412 / -412 / -403
         let is412 = status == 412 || biliCode == -412
         if is412 || status == 403 || status == 418 || biliCode == -352 || biliCode == -401 || biliCode == -403 {
             if sign && (biliCode == -403 || is412) {
                 wbiKeys = nil
+                wbiTask = nil
                 invalidate(group: "nav")
+                if stage == .search && is412 {
+                    guestFingerprint.removeAll()
+                    fingerprintTask = nil
+                    invalidate(group: "device")
+                }
+                if !retriedWBI {
+                    return try await performRequest(
+                        path: path,
+                        params: params,
+                        form: form,
+                        sign: sign,
+                        stage: stage,
+                        allowGuestNav: allowGuestNav,
+                        overrideCredentials: overrideCredentials,
+                        timeout: timeout,
+                        retriedWBI: true
+                    )
+                }
             }
             if stage == .search && is412 {
                 guestFingerprint.removeAll()
+                fingerprintTask = nil
                 invalidate(group: "device")
             }
             let err = BilibiliError.riskControl("访问受限，请稍后再试（HTTP \(status)\(biliCode.map { " · B站 \($0)" } ?? "")）")
@@ -565,7 +671,7 @@ actor BilibiliClient {
                       result[item.name] == nil,
                       let raw = item.value, !raw.isEmpty else { continue }
                 let value = item.name == "SESSDATA"
-                    ? (raw.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? raw)
+                    ? NativePlatformHTTP.percentEncode(raw)
                     : raw
                 if BilibiliValidators.safeCookie(value) {
                     result[item.name] = value
@@ -587,7 +693,7 @@ actor BilibiliClient {
         let (_, response) = try await noRedirectSession.data(for: request)
         guard let http = response as? HTTPURLResponse,
               let location = http.value(forHTTPHeaderField: "Location"),
-              location.range(of: #"^https?://(?:(?:www|m)\.)?bilibili\.com/video/"#, options: [.regularExpression, .caseInsensitive]) != nil else {
+              Self.videoRedirectRegex.firstMatch(in: location, range: NSRange(location.startIndex..., in: location)) != nil else {
             throw BilibiliError.notFound("短链接没有指向哔哩哔哩视频")
         }
         return location
@@ -613,17 +719,34 @@ actor BilibiliClient {
 
     func videoCards(hits: [JSONValue]) async throws -> [JSONValue] {
         let keys = Array(Set(hits.compactMap { row -> String? in
-            guard BilibiliValidators.bv(row["bvid"]?.string) != nil,
-                  let aid = BilibiliValidators.numberID(row["aid"]),
-                  BilibiliValidators.numberID(row["cid"]) == nil else { return nil }
+            guard BilibiliValidators.bv(row["bvid"]?.string ?? row["bv_id"]?.string) != nil,
+                  let aid = BilibiliValidators.numberID(row["aid"] ?? row["id"]),
+                  BilibiliValidators.numberID(row["cid"] ?? row["ugc"]?["first_cid"]) == nil else { return nil }
             return "av\(aid)"
         }))
         guard !keys.isEmpty else { return hits }
-        let cards = try await get("article/cards", params: ["ids": keys.joined(separator: ",")], stage: .video, ttl: 300)
+        var mergedCards: [String: JSONValue] = [:]
+        let chunkSize = 50
+        if keys.count <= chunkSize {
+            if let cards = try await get("article/cards", params: ["ids": keys.joined(separator: ",")], stage: .video, ttl: 300).object {
+                mergedCards = cards
+            }
+        } else {
+            let chunks = stride(from: 0, to: keys.count, by: chunkSize).map {
+                Array(keys[$0..<min($0 + chunkSize, keys.count)])
+            }
+            for chunk in chunks {
+                if let cards = try? await get("article/cards", params: ["ids": chunk.joined(separator: ",")], stage: .video, ttl: 300).object {
+                    for (k, v) in cards { mergedCards[k] = v }
+                }
+            }
+        }
+        guard !mergedCards.isEmpty else { return hits }
         return hits.map { row in
-            guard let aid = BilibiliValidators.numberID(row["aid"]),
-                  let card = cards["av\(aid)"]?.object,
-                  card["bvid"]?.string == row["bvid"]?.string,
+            guard let rowBV = BilibiliValidators.bv(row["bvid"]?.string ?? row["bv_id"]?.string),
+                  let aid = BilibiliValidators.numberID(row["aid"] ?? row["id"]),
+                  let card = mergedCards["av\(aid)"]?.object,
+                  card["bvid"]?.string == rowBV,
                   BilibiliValidators.numberID(card["aid"]) == aid,
                   BilibiliValidators.numberID(card["cid"]) != nil,
                   var merged = row.object else {
@@ -634,17 +757,57 @@ actor BilibiliClient {
         }
     }
 
-    func searchType(keyword: String, page: Int, searchType: String, musicOnly: Bool) async throws -> JSONValue {
+    func searchType(keyword: String, page: Int, pageSize: Int = 20, searchType: String, musicOnly: Bool) async throws -> JSONValue {
+        let clampedSize = min(max(pageSize, 1), 50)
         var params: [String: String] = [
             "keyword": keyword,
             "page": String(max(1, page)),
-            "page_size": "20",
+            "page_size": String(clampedSize),
             "search_type": searchType
         ]
         if searchType == "video" && musicOnly {
             params["tids"] = "3"
         }
         return try await get("web-interface/wbi/search/type", params: params, sign: true, stage: .search, ttl: 300)
+    }
+
+    // MARK: - Playback Resume & Heartbeat Reporting
+
+    func playerResumeTime(bvid: String, cid: Int) async -> TimeInterval? {
+        guard hasCredentials, cid > 0, let validBV = BilibiliValidators.bv(bvid) else { return nil }
+        guard let data = try? await get(
+            "player/wbi/v2",
+            params: ["bvid": validBV, "cid": String(cid)],
+            sign: true,
+            stage: .resume,
+            ttl: 0,
+            timeout: 2.0
+        ) else { return nil }
+        let lastPlayCID = data["last_play_cid"]?.int ?? 0
+        guard lastPlayCID == 0 || lastPlayCID == cid,
+              let lastPlayTime = data["last_play_time"]?.int,
+              lastPlayTime >= 10_000 else {
+            return nil
+        }
+        return TimeInterval(lastPlayTime) / 1000.0
+    }
+
+    func reportHeartbeat(aid: Int?, bvid: String, cid: Int, playedTime: Int, realtime: Int? = nil) async {
+        guard hasCredentials, cid > 0, let validBV = BilibiliValidators.bv(bvid) else { return }
+        let creds = syncSessionIfNeeded()
+        guard let csrf = creds["bili_jct"], BilibiliValidators.hex32(csrf) else { return }
+        var form: [String: String] = [
+            "bvid": validBV,
+            "cid": String(cid),
+            "played_time": String(playedTime),
+            "realtime": String(max(0, realtime ?? playedTime)),
+            "type": "3",
+            "play_type": "0"
+        ]
+        if let aid, aid > 0 {
+            form["aid"] = String(aid)
+        }
+        _ = try? await post("click-interface/web/heartbeat", form: form, stage: .heartbeat, timeout: 4.0)
     }
 
     func searchSuggestions(term: String) async throws -> [String] {
@@ -721,39 +884,38 @@ actor BilibiliClient {
         let previousHost = (recent != nil && recent!.until > Date()) ? recent!.host : nil
         let now = Date().timeIntervalSince1970
 
-        // 1. Instant direct path: hand the best fresh, healthy CDN URL directly to RemoteAudioSource.
-        let candidates = fallbackCandidates(primary: stream, allStreams: allStreams)
-        for candidate in candidates {
-            let ranked = candidate.urls
-                .filter { Self.urlDeadline($0) > now + 90 }
-                .sorted { a, b in
-                    let ha = URL(string: a)?.host?.lowercased() ?? ""
-                    let hb = URL(string: b)?.host?.lowercased() ?? ""
-                    let ra = (preferredHosts[ha] ?? 0) - (ha == previousHost ? 10 : 0) - (ha.contains(".mcdn.") ? 1 : 0)
-                    let rb = (preferredHosts[hb] ?? 0) - (hb == previousHost ? 10 : 0) - (hb.contains(".mcdn.") ? 1 : 0)
-                    return ra > rb
-                }
-            if let fastURL = ranked.first(where: { urlString in
-                let host = URL(string: urlString)?.host?.lowercased() ?? ""
-                return (preferredHosts[host] ?? 0) >= 0 && host != previousHost
-            }) {
-                rememberHost(streamKey: streamKey, url: fastURL)
-                let estSize = candidate.expectedSize
-                    ?? (candidate.durationMS > 0 && candidate.bitrate > 0
-                        ? Int((Double(candidate.bitrate) * Double(candidate.durationMS) / 8000.0).rounded())
-                        : 0)
-                return BilibiliResolvedAudio(
-                    url: fastURL,
-                    durationMS: candidate.durationMS,
-                    bitrate: candidate.bitrate,
-                    size: estSize,
-                    format: candidate.formatExtension,
-                    quality: candidate.quality
-                )
+        // 1. Instant direct path: ONLY try `stream` (primary) so we never silently jump to another quality tier.
+        // If all primary hosts match `previousHost` or were penalized, fall through to probeDirectStream(primary).
+        let primaryRanked = stream.urls
+            .filter { Self.urlDeadline($0) > now + 90 }
+            .sorted { a, b in
+                let ha = URL(string: a)?.host?.lowercased() ?? ""
+                let hb = URL(string: b)?.host?.lowercased() ?? ""
+                let ra = (preferredHosts[ha] ?? 0) - (ha == previousHost ? 10 : 0) - (ha.contains(".mcdn.") ? 1 : 0)
+                let rb = (preferredHosts[hb] ?? 0) - (hb == previousHost ? 10 : 0) - (hb.contains(".mcdn.") ? 1 : 0)
+                return ra > rb
             }
+        if let fastURL = primaryRanked.first(where: { urlString in
+            let host = URL(string: urlString)?.host?.lowercased() ?? ""
+            return (preferredHosts[host] ?? 0) >= 0 && host != previousHost
+        }) {
+            rememberHost(streamKey: streamKey, url: fastURL)
+            let estSize = stream.expectedSize
+                ?? (stream.durationMS > 0 && stream.bitrate > 0
+                    ? Int((Double(stream.bitrate) * Double(stream.durationMS) / 8000.0).rounded())
+                    : 0)
+            return BilibiliResolvedAudio(
+                url: fastURL,
+                durationMS: stream.durationMS,
+                bitrate: stream.bitrate,
+                size: estSize,
+                format: stream.formatExtension,
+                quality: stream.quality
+            )
         }
 
-        // 2. Fallback probe path when all hosts were penalized or retried.
+        // 2. Fallback probe path: always probes `primary` first, then lower-or-equal quality fallbacks.
+        let candidates = Self.fallbackCandidates(primary: stream, allStreams: allStreams)
         for candidate in candidates {
             try Task.checkCancellation()
             if case .direct(let resolved) = await probeDirectStream(stream: candidate, previousHost: previousHost) {
@@ -789,17 +951,22 @@ actor BilibiliClient {
         case unavailable
     }
 
-    private func fallbackCandidates(primary: BilibiliAudioStream, allStreams: [BilibiliAudioStream]) -> [BilibiliAudioStream] {
+    static func fallbackCandidates(primary: BilibiliAudioStream, allStreams: [BilibiliAudioStream]) -> [BilibiliAudioStream] {
         var list = [primary]
+        let primaryRank = qualityRank[primary.quality] ?? 3
         let others = allStreams
-            .filter { $0.id != primary.id && $0.codec != .dolby }
-            .sorted { $0.bitrate > $1.bitrate }
+            .filter { $0.id != primary.id && $0.codec != .dolby && (qualityRank[$0.quality] ?? 0) <= primaryRank }
+            .sorted { lhs, rhs in
+                let lr = qualityRank[lhs.quality] ?? 0
+                let rr = qualityRank[rhs.quality] ?? 0
+                return lr != rr ? lr > rr : lhs.bitrate > rhs.bitrate
+            }
         list.append(contentsOf: others)
         return list
     }
 
     private func rememberHost(streamKey: String, url: String) {
-        guard let host = URL(string: url)?.host else { return }
+        guard let host = URL(string: url)?.host?.lowercased() else { return }
         if lastStreamHost.count >= 24 {
             if let oldest = lastStreamHost.min(by: { $0.value.until < $1.value.until })?.key {
                 lastStreamHost.removeValue(forKey: oldest)
@@ -831,7 +998,7 @@ actor BilibiliClient {
 
         for urlString in validURLs.prefix(3) {
             if Task.isCancelled { return .unavailable }
-            let host = URL(string: urlString)?.host ?? ""
+            let host = URL(string: urlString)?.host?.lowercased() ?? ""
             let outcome = await probeAuthenticated(urlString: urlString, stream: stream)
             switch outcome {
             case .direct:

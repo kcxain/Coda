@@ -443,7 +443,6 @@ struct DownloadCollectionButton: View {
     var compact = false
     var menuPresentation = false
     @ObservedObject private var downloads = DownloadManager.shared
-    @ObservedObject private var progress = DownloadManager.shared.progress
     @EnvironmentObject private var settings: SettingsManager
     @State private var isSubmitting = false
     @State private var confirmRemoval = false
@@ -465,16 +464,6 @@ struct DownloadCollectionButton: View {
     }
     private var isActive: Bool { collectionJobs.contains { $0.status.isInProgress } }
     private var canResume: Bool { collectionJobs.contains { $0.status.canResume && $0.status != .waitingNetwork } }
-    private var fraction: Double? {
-        let ids = Set(tracks.map(\.id))
-        guard !ids.isEmpty else { return nil }
-        let jobs = Dictionary(collectionJobs.map { ($0.track.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let saved = downloadedIDs
-        let total = ids.reduce(0.0) { sum, id in
-            sum + (jobs[id].flatMap { progress.fraction(for: $0) } ?? (saved.contains(id) ? 1 : 0))
-        }
-        return total > 0 ? total / Double(ids.count) : nil
-    }
     private var title: String {
         if isActive || isSubmitting { return String(localized: "停止下载") }
         if canResume { return String(localized: "继续下载") }
@@ -508,9 +497,7 @@ struct DownloadCollectionButton: View {
             if menuPresentation {
                 Label(title, systemImage: isActive ? "stop.circle" : (isComplete ? "checkmark.circle" : "arrow.down.circle"))
             } else {
-                DownloadButtonIcon(isActive: isActive || isSubmitting, isComplete: isComplete && !canResume && !isActive,
-                                   progress: fraction, size: compact ? 21 : 19, symbolSize: compact ? 16 : 14,
-                                   completedSymbol: "checkmark")
+                collectionIcon
                     .foregroundStyle(Theme.accent)
                     .frame(width: compact ? 38 : 34, height: compact ? 38 : 34)
                     .background(.primary.opacity(0.06), in: Circle())
@@ -587,6 +574,29 @@ struct DownloadCollectionButton: View {
         }
     }
 
+    @ViewBuilder
+    private var collectionIcon: some View {
+        if isActive || isSubmitting {
+            CollectionDownloadProgressIcon(
+                tracks: tracks,
+                collectionJobs: collectionJobs,
+                downloadedIDs: downloadedIDs,
+                isActive: isActive || isSubmitting,
+                isComplete: isComplete && !canResume && !isActive,
+                compact: compact
+            )
+        } else {
+            DownloadButtonIcon(
+                isActive: false,
+                isComplete: isComplete && !canResume,
+                progress: nil,
+                size: compact ? 21 : 19,
+                symbolSize: compact ? 16 : 14,
+                completedSymbol: "checkmark"
+            )
+        }
+    }
+
     private func requestRemoval() {
         pendingRemoval = downloadedIDs
         guard !pendingRemoval.isEmpty else { return }
@@ -603,5 +613,38 @@ struct DownloadCollectionButton: View {
             pendingRemoval = []
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }
+    }
+}
+
+/// Observes `DownloadManager.shared.progress` only while a non-menu collection
+/// button is actively downloading, avoiding 4 Hz invalidations on idle/menu buttons.
+private struct CollectionDownloadProgressIcon: View {
+    let tracks: [Track]
+    let collectionJobs: [DownloadJob]
+    let downloadedIDs: Set<Int>
+    let isActive: Bool
+    let isComplete: Bool
+    let compact: Bool
+    @ObservedObject private var progress = DownloadManager.shared.progress
+
+    private var fraction: Double? {
+        let ids = Set(tracks.map(\.id))
+        guard !ids.isEmpty else { return nil }
+        let jobs = Dictionary(collectionJobs.map { ($0.track.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let total = ids.reduce(0.0) { sum, id in
+            sum + (jobs[id].flatMap { progress.fraction(for: $0) } ?? (downloadedIDs.contains(id) ? 1 : 0))
+        }
+        return total > 0 ? total / Double(ids.count) : nil
+    }
+
+    var body: some View {
+        DownloadButtonIcon(
+            isActive: isActive,
+            isComplete: isComplete,
+            progress: fraction,
+            size: compact ? 21 : 19,
+            symbolSize: compact ? 16 : 14,
+            completedSymbol: "checkmark"
+        )
     }
 }

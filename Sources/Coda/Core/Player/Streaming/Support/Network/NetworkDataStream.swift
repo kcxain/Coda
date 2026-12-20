@@ -33,6 +33,7 @@ final class NetworkDataStream {
         let error: Error?
     }
 
+    private let stateLock = UnfairLock()
     private var streamCallback: StreamCompletion?
 
     /// The serial queue for all internal async actions.
@@ -42,11 +43,19 @@ final class NetworkDataStream {
     private var state: State
 
     var isCancelled: Bool {
-        state == .cancelled
+        stateLock.withLock { state == .cancelled }
+    }
+
+    var isSuspended: Bool {
+        stateLock.withLock { state == .suspended }
     }
 
     /// the underlying task of the network request
-    var task: URLSessionTask?
+    private var _task: URLSessionTask?
+    var task: URLSessionTask? {
+        get { stateLock.withLock { _task } }
+        set { stateLock.withLock { _task = newValue } }
+    }
 
     var urlResponse: HTTPURLResponse? {
         task?.response as? HTTPURLResponse
@@ -60,36 +69,46 @@ final class NetworkDataStream {
 
     func task(for request: URLRequest, using session: URLSession) -> URLSessionTask {
         let task = session.dataTask(with: request)
-        self.task = task
+        stateLock.withLock { _task = task }
         return task
     }
 
     @discardableResult
     func responseStream(completion: @escaping StreamCompletion) -> Self {
-        streamCallback = completion
+        stateLock.withLock { streamCallback = completion }
         return self
     }
 
     @discardableResult
     func resume() -> Self {
-        guard state.canBecome(.resumed) else { return self }
-        state = .resumed
-        task?.resume()
+        let taskToResume: URLSessionTask? = stateLock.withLock {
+            guard state.canBecome(.resumed) else { return nil }
+            state = .resumed
+            return _task
+        }
+        taskToResume?.resume()
         return self
     }
 
     func cancel() {
-        guard state.canBecome(.cancelled) else { return }
-        state = .cancelled
-        streamCallback = nil
-        task?.cancel()
-        task = nil
+        let taskToCancel: URLSessionTask? = stateLock.withLock {
+            guard state.canBecome(.cancelled) else { return nil }
+            state = .cancelled
+            streamCallback = nil
+            let existing = _task
+            _task = nil
+            return existing
+        }
+        taskToCancel?.cancel()
     }
 
     func suspend() {
-        guard state.canBecome(.suspended) else { return }
-        state = .suspended
-        task?.suspend()
+        let taskToSuspend: URLSessionTask? = stateLock.withLock {
+            guard state.canBecome(.suspended) else { return nil }
+            state = .suspended
+            return _task
+        }
+        taskToSuspend?.suspend()
     }
 
     // MARK: Internal
@@ -97,7 +116,7 @@ final class NetworkDataStream {
     func didReceive(response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
             guard let self = self else { return }
-            guard let streamCallback = self.streamCallback else { return }
+            guard let streamCallback = self.stateLock.withLock(body: { self.streamCallback }) else { return }
             streamCallback(.response(response))
         }
     }
@@ -105,7 +124,7 @@ final class NetworkDataStream {
     func didReceive(data: Data, response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
             guard let self = self else { return }
-            guard let streamCallback = self.streamCallback else { return }
+            guard let streamCallback = self.stateLock.withLock(body: { self.streamCallback }) else { return }
             let streamResponse = Response(response: response, data: data)
             streamCallback(.stream(.success(streamResponse)))
         }
@@ -114,7 +133,13 @@ final class NetworkDataStream {
     func didComplete(with error: Error?, response: HTTPURLResponse?) {
         underlyingQueue.async { [weak self] in
             guard let self = self else { return }
-            guard let stream = self.streamCallback else { return }
+            let stream = self.stateLock.withLock { () -> StreamCompletion? in
+                if self.state.canBecome(.finished) {
+                    self.state = .finished
+                }
+                return self.streamCallback
+            }
+            guard let stream else { return }
             if let error = error {
                 stream(.stream(.failure(error)))
             } else {

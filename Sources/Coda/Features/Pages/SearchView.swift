@@ -309,6 +309,9 @@ final class SearchSession: ObservableObject {
 
     func setQuery(_ newQuery: String) {
         query = newQuery
+        if newQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            aggregate.reset()
+        }
         for model in [single, merged] + platforms.values { model.setQuery(newQuery) }
     }
 
@@ -329,7 +332,6 @@ struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
-    @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
     @FocusState private var searchFocused: Bool

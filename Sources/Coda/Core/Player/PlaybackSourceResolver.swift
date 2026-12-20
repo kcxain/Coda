@@ -118,17 +118,34 @@ enum PlaybackSourceResolver {
     /// Asks the track's own platform.
     static func official(_ track: Track) async -> Official {
         let settings = SettingsManager.shared
+        let preferredQuality = settings.preferredPlaybackQuality
+        let alwaysHighest = settings.alwaysHighestAudioQuality
+        let wantsSpatial = settings.preferSpatialAudio
+            && preferredQuality != .sky
+            && track.provider != .bilibili
+            && track.provider != .youtubeMusic
         do {
-            // The spatial mix is asked for alone first: a platform without it
-            // answers a lower tier, which the slider's own request decides.
-            if settings.preferSpatialAudio,
-               let spatial = try? await MusicLibrary.preferredSongURL(id: track.id, quality: .sky, alwaysHighest: false),
-               spatial.resolvedAudioQuality == .sky, spatial.freeTrialInfo == nil, spatial.url?.isEmpty == false {
-                return Official(data: spatial)
+            // When spatial is preferred on a spatial-capable platform, fire the
+            // spatial probe and the regular preferred-tier request concurrently
+            // so a missing spatial mix never pays a second serial RTT.
+            if wantsSpatial {
+                let trackID = track.id
+                let preferredTask = Task {
+                    try await MusicLibrary.preferredSongURL(
+                        id: trackID, quality: preferredQuality, alwaysHighest: alwaysHighest)
+                }
+                let spatial = try? await MusicLibrary.preferredSongURL(
+                    id: trackID, quality: .sky, alwaysHighest: false)
+                if let spatial, spatial.resolvedAudioQuality == .sky,
+                   spatial.freeTrialInfo == nil, spatial.url?.isEmpty == false {
+                    preferredTask.cancel()
+                    return Official(data: spatial)
+                }
+                return Official(data: try await preferredTask.value)
             }
             return Official(data: try await MusicLibrary.preferredSongURL(
-                id: track.id, quality: settings.preferredPlaybackQuality,
-                alwaysHighest: settings.alwaysHighestAudioQuality))
+                id: track.id, quality: preferredQuality,
+                alwaysHighest: alwaysHighest))
         } catch {
             return Official(error: error)
         }

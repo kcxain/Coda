@@ -2,6 +2,10 @@ import Foundation
 
 @MainActor
 final class StreamingAudioCacheWriter {
+    /// Never cache long-form audio (> 20 min) or huge files (> 150 MB) to SSD cache.
+    nonisolated static let maximumCachedDuration: TimeInterval = 20 * 60
+    nonisolated static let maximumCachedFileBytes: Int64 = 150_000_000
+
     private nonisolated let file: StreamingAudioCacheFile
 
     private init(file: StreamingAudioCacheFile) { self.file = file }
@@ -9,9 +13,12 @@ final class StreamingAudioCacheWriter {
     static func make(url: URL, track: Track, requestedQuality: String, servedQuality: String?,
                      source: AudioCacheSource, servedBitrate: Int? = nil,
                      origin: AudioCacheOrigin = AudioCacheOrigin()) async -> StreamingAudioCacheWriter? {
+        guard track.duration <= Self.maximumCachedDuration else { return nil }
         let cache = AudioCache.shared
         let limit = await SettingsManager.shared.effectiveAudioCacheSizeMB()
         guard SettingsManager.shared.enableAudioCache, limit > 0 else { return nil }
+        let effectiveMaxBytes = min(Int64(limit) * 1_000_000, Self.maximumCachedFileBytes)
+        guard effectiveMaxBytes > 0 else { return nil }
         do {
             // The response MIME type supplies an extension for opaque CDN URLs.
             let ext = CachingAudioResourceLoader.fileExtension(for: url, contentType: nil) ?? "audio"
@@ -20,7 +27,7 @@ final class StreamingAudioCacheWriter {
                 origin: origin, fileExtension: ext, maximumSizeMB: limit)
             do {
                 let file = try StreamingAudioCacheFile(fileURL: session.partialFileURL,
-                    maximumBytes: Int64(limit) * 1_000_000) { result in
+                    maximumBytes: effectiveMaxBytes) { result in
                     Task { @MainActor in
                         do {
                             let completed = try result.get()

@@ -908,10 +908,8 @@ public struct IOSMainWindow: View {
             .animation(.spring(duration: 0.3), value: toasts.current)
     }
 
-    /// The player loads its own artwork; the shared copy serves the ambient background.
-    private var needsSharedArtwork: Bool {
-        settings.showMainWindowAmbientBackground
-    }
+    /// The player loads its own artwork.
+    private var needsSharedArtwork: Bool { false }
 
     @ViewBuilder
     private var presentationRoot: some View {
@@ -1037,15 +1035,6 @@ public struct IOSMainWindow: View {
                             landscapeBackButton
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
-                        .ignoresSafeArea()
-                    }
-                }
-                .overlay {
-                    if settings.showMainWindowAmbientBackground {
-                        MainWindowAmbientBackground(
-                            colors: artworkStore.colors,
-                            intensity: settings.mainWindowAmbientBackgroundIntensity
-                        )
                         .ignoresSafeArea()
                     }
                 }

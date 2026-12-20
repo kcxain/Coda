@@ -58,8 +58,9 @@ struct ListeningModeCard: View, Equatable {
     /// rounded clip and the shadows of its icon and name. Dozens of cards
     /// scrolling at once, many of them under the iPad's blurred sidebar, made
     /// the shelf drop frames.
+    @ViewBuilder
     private func face(side: CGFloat, shape: RoundedRectangle) -> some View {
-        ZStack(alignment: .bottomLeading) {
+        let base = ZStack(alignment: .bottomLeading) {
             ListeningModeBackdrop.image(of: mode)
                 .resizable()
                 .interpolation(.high)
@@ -94,7 +95,11 @@ struct ListeningModeCard: View, Equatable {
                     .padding(3)
             }
         }
-        .drawingGroup()
+        #if os(macOS)
+        base
+        #else
+        base.drawingGroup()
+        #endif
     }
 
     @ViewBuilder

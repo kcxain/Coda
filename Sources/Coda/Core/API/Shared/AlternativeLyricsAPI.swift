@@ -1,7 +1,6 @@
 // Adapted from WXRIW/Lyricify-Lyrics-Helper (Apache-2.0).
 // Swift port of LRCLIB provider and QRC/KRC format helpers; see ThirdPartyNotices.
 import Foundation
-import zlib
 
 struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable {
     let rawValue: String
@@ -168,18 +167,61 @@ enum AlternativeLyricsAPI {
         return selection
     }
 
+    private static let bracketTagRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]"#)
+
+    private struct ScoredEntry: Sendable {
+        let candidate: LyricsCandidate
+        let score: Double
+        let instrumental: Bool
+        let isExactIDSyllableSynced: Bool
+    }
+
+    private enum AutomaticEvent: Sendable {
+        case provider(LyricsSource, [LyricsCandidate]?)
+        case earlyStop
+    }
+
+    private static func scoreOnce(_ candidate: LyricsCandidate, for track: Track) -> ScoredEntry? {
+        guard let score = LyricsMatching.score(candidate, for: track) else { return nil }
+        let instrumental = LyricsMatching.isInstrumental(candidate)
+        let hasWordFormat = candidate.response.ttml != nil || !(candidate.response.yrc?.lyric ?? "").isEmpty
+        let exactWordSynced = candidate.matchedByID && !instrumental && hasWordFormat && score >= 112
+        return ScoredEntry(candidate: candidate, score: score, instrumental: instrumental,
+                           isExactIDSyllableSynced: exactWordSynced)
+    }
+
+    private static func bestSelection(from scored: [ScoredEntry]) -> LyricsSelection? {
+        guard !scored.isEmpty else { return nil }
+        if let native = scored.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
+            return LyricsSelection(source: native.candidate.source, response: native.candidate.response)
+        }
+        let order = LyricsSource.providers
+        let ranked = scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let left = order.firstIndex(of: lhs.candidate.source) ?? order.count
+            let right = order.firstIndex(of: rhs.candidate.source) ?? order.count
+            if left != right { return left < right }
+            return lhs.candidate.id < rhs.candidate.id
+        }
+        let chosen = ranked.first { !$0.instrumental } ?? ranked.first
+        return chosen.map { LyricsSelection(source: $0.candidate.source, response: $0.candidate.response) }
+    }
+
     /// Each provider runs independently with a deadline. Arrival order does not
     /// affect ranking, and a missing or broken provider cannot discard good hits.
+    /// Candidates are parsed & scored once on arrival, and an exact-ID syllable-synced
+    /// hit short-circuits remaining slow providers instead of waiting out the full timeout.
     static func automatic(track: Track, timeout: TimeInterval = 12,
                           providers: [LyricsSource] = LyricsSource.providers,
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           onChecked: SourceCheck? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let results = await withTaskGroup(of: (LyricsSource, [LyricsCandidate]?).self) { group in
+        let expectsAMLL = providers.contains(.amll)
+        let scored = await withTaskGroup(of: AutomaticEvent.self) { group in
             for source in providers {
                 group.addTask {
                     // nil: the provider failed or ran out of time.
-                    await withTaskGroup(of: [LyricsCandidate]?.self) { race in
+                    let outcome = await withTaskGroup(of: [LyricsCandidate]?.self) { race in
                         race.addTask {
                             do { return try await loader(source) } catch Failure.noMatch { return [] } catch { return nil }
                         }
@@ -189,26 +231,63 @@ enum AlternativeLyricsAPI {
                         }
                         let first = await race.next() ?? nil
                         race.cancelAll()
-                        return (source, first)
+                        return first
+                    }
+                    return .provider(source, outcome)
+                }
+            }
+            var allScored: [ScoredEntry] = []
+            var settledSources = Set<LyricsSource>()
+            var remainingProviders = providers.count
+            var previousSource: LyricsSource?
+            var hasExactIDSyllableSynced = false
+            var graceTimerStarted = false
+
+            for await event in group {
+                switch event {
+                case .earlyStop:
+                    group.cancelAll()
+                    return allScored
+                case .provider(let source, let candidates):
+                    settledSources.insert(source)
+                    remainingProviders -= 1
+                    if let candidates {
+                        let providerScored = candidates.compactMap { scoreOnce($0, for: track) }
+                        allScored.append(contentsOf: providerScored)
+                        if providerScored.contains(where: \.isExactIDSyllableSynced) {
+                            hasExactIDSyllableSynced = true
+                        }
+                        if !Task.isCancelled {
+                            await onChecked?(source, !providerScored.isEmpty)
+                            if let best = bestSelection(from: allScored), best.source != previousSource {
+                                previousSource = best.source
+                                await onUpdate?(best)
+                            }
+                        }
+                    }
+                    if remainingProviders == 0 {
+                        group.cancelAll()
+                        return allScored
+                    }
+                    if hasExactIDSyllableSynced {
+                        if !expectsAMLL || settledSources.contains(.amll) {
+                            group.cancelAll()
+                            return allScored
+                        } else if !graceTimerStarted {
+                            graceTimerStarted = true
+                            let grace = min(max(0, timeout), 1.5)
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
+                                return .earlyStop
+                            }
+                        }
                     }
                 }
             }
-            var all: [LyricsCandidate] = []
-            var previousSource: LyricsSource?
-            for await (source, candidates) in group {
-                guard let candidates else { continue }
-                all.append(contentsOf: candidates)
-                guard !Task.isCancelled else { continue }
-                await onChecked?(source, LyricsMatching.best(candidates, for: track) != nil)
-                if let best = LyricsMatching.best(all, for: track), best.source != previousSource {
-                    previousSource = best.source
-                    await onUpdate?(best)
-                }
-            }
-            return all
+            return allScored
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
+        guard let selection = bestSelection(from: scored) else { throw Failure.noMatch }
         return selection
     }
 
@@ -294,23 +373,34 @@ enum AlternativeLyricsAPI {
                 song.duration > 0 ? song.duration : nil
             )
         }
-        var results: [LyricsCandidate] = []
-        for song in matches.prefix(3) {
-            try Task.checkCancellation()
-            guard let response = try? await fetchLyrics(song),
-                  response.nolyric != true,
-                  let candidate = makeCandidate(
-                      source: source,
-                      id: song.platformHandle,
-                      title: song.name,
-                      artists: artistList(of: song),
-                      album: song.album.isEmpty ? nil : song.album,
-                      duration: song.duration > 0 ? song.duration : nil,
-                      response: response,
-                      track: track
-                  ) else { continue }
-            results.append(candidate)
+        let topMatches = Array(matches.prefix(3))
+        guard !topMatches.isEmpty else { return [] }
+        let results = await withTaskGroup(of: (Int, LyricsCandidate?).self) { group in
+            for (idx, song) in topMatches.enumerated() {
+                group.addTask {
+                    guard !Task.isCancelled,
+                          let response = try? await fetchLyrics(song),
+                          response.nolyric != true,
+                          let candidate = makeCandidate(
+                              source: source,
+                              id: song.platformHandle,
+                              title: song.name,
+                              artists: artistList(of: song),
+                              album: song.album.isEmpty ? nil : song.album,
+                              duration: song.duration > 0 ? song.duration : nil,
+                              response: response,
+                              track: track
+                          ) else { return (idx, nil) }
+                    return (idx, candidate)
+                }
+            }
+            var indexed: [(Int, LyricsCandidate)] = []
+            for await (idx, candidate) in group {
+                if let candidate { indexed.append((idx, candidate)) }
+            }
+            return indexed.sorted { $0.0 < $1.0 }.map(\.1)
         }
+        try Task.checkCancellation()
         return results
     }
 
@@ -434,7 +524,8 @@ enum AlternativeLyricsAPI {
         if isQQInstrumental(lrc) { return instrumentalResponse() }
         let translation = (json["trans"] as? String).flatMap(decoded).map { text in
             text.components(separatedBy: .newlines).filter { line in
-                line.replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+                let range = NSRange(line.startIndex..., in: line)
+                return bracketTagRegex.stringByReplacingMatches(in: line, range: range, withTemplate: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines) != "//"
             }.joined(separator: "\n")
         }

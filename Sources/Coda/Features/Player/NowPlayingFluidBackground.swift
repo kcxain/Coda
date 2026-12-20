@@ -14,32 +14,58 @@ struct NowPlayingFluidBackground: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var visibility = MainWindowVisibility.shared
+    #endif
 
-    private var allowsAnimation: Bool {
-        #if os(iOS)
+    var body: some View {
+        #if os(macOS)
+        macBackdrop
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .ignoresSafeArea()
+        #else
         // The native view suspends on didEnterBackground and resumes on
         // didBecomeActive itself. Inside the pre-iOS 18 cover, iPadOS 16 can
         // leave scenePhase at `.background` after the player is shown, which
         // stopped the artwork motion.
-        return true
-        #else
-        // A visible Mac window keeps moving when another app takes focus;
-        // occlusion and miniaturising are covered by `visibility`.
-        return scenePhase != .background
-        #endif
-    }
-
-    var body: some View {
         FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
-            running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
+            running: playing && !reduceMotion && visibility.isVisible,
             dark: colorScheme == .dark, increasedContrast: contrast == .increased,
             reduceMotion: reduceMotion)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .ignoresSafeArea()
+        #endif
     }
+
+    #if os(macOS)
+    /// Zero-GPU-cost static/crossfading gradient derived from `ArtworkPalette`,
+    /// bypassing the 30fps Metal shader, `MTKView`, and `CADisplayLink` on macOS.
+    private var macBackdrop: some View {
+        let dark = colorScheme == .dark
+        let highContrast = contrast == .increased
+        let shade = highContrast ? (dark ? 0.56 : 0.44) : (dark ? 0.40 : 0.26)
+        return ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: colors.primary, location: 0.0),
+                    .init(color: colors.secondary, location: 0.62),
+                    .init(color: Color.black.opacity(dark ? 0.88 : 0.70), location: 1.0),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            LinearGradient(
+                colors: [.black.opacity(shade * 0.45), .black.opacity(shade)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: colors)
+    }
+    #endif
 }
 
 private struct FluidBackgroundSurface: PlatformViewRepresentable {
